@@ -101,6 +101,9 @@ int main(void) {
 
   AppConfig cfg = app_config_defaults();
   cfg.scrollback_lines = 64;
+  cfg.padding_x = 0;
+  cfg.padding_y = 0;
+  TermMetrics tm = app_compute_metrics(800, 500, 10, 20, &cfg);
   MuxTestCtx ctx = {.el = el};
   eloop_set_child_cb(el, on_child_exit, &ctx);
 
@@ -145,19 +148,26 @@ int main(void) {
   const Tab *tab = mux_active_tab(ctx.mux);
   assert(tab && tab_pane_count(tab) == 3);
   Pane *bot_right = mux_active_pane(ctx.mux);
-  assert(bot_right->term_cols == 40 && bot_right->term_rows == 12);
+  int half_cols = tm.grid_cols / 2;
+  int right_cols = tm.grid_cols - half_cols;
+  int top_rows = tm.grid_rows / 2;
+  int bot_rows = tm.grid_rows - top_rows;
+  assert(bot_right->term_cols == right_cols &&
+         bot_right->term_rows == bot_rows);
 
   assert(mux_focus_dir(ctx.mux, MUX_DIR_UP) == 0);
   Pane *top_right = mux_active_pane(ctx.mux);
-  assert(top_right != bot_right && top_right->term_rows == 12);
+  assert(top_right != bot_right && top_right->term_rows == top_rows);
 
   assert(mux_focus_dir(ctx.mux, MUX_DIR_LEFT) == 0);
   Pane *left_pane = mux_active_pane(ctx.mux);
-  assert(left_pane->term_cols == 40 && left_pane->term_rows == 24);
+  assert(left_pane->term_cols == half_cols &&
+         left_pane->term_rows == tm.grid_rows);
 
   /* Resize vertical divider right */
   assert(mux_resize_pane(ctx.mux, MUX_DIR_RIGHT) == 0);
-  assert(left_pane->term_cols > 40 && top_right->term_cols < 40);
+  assert(left_pane->term_cols > half_cols &&
+         top_right->term_cols < right_cols);
 
   /* Exit two split panes -> back to 1 full pane */
   assert(mux_focus_dir(ctx.mux, MUX_DIR_RIGHT) == 0);
@@ -169,7 +179,12 @@ int main(void) {
   assert(mux_close_active_pane(ctx.mux) == 0);
   assert(tab_pane_count(mux_active_tab(ctx.mux)) == 1);
   Pane *p0 = mux_active_pane(ctx.mux);
-  assert(p0->term_cols == 80 && p0->term_rows == 24);
+  assert(p0->term_cols == tm.grid_cols && p0->term_rows == tm.grid_rows);
+
+  /* Verify Nord 16-color ANSI palette (color 4 = #81A1C1, not VGA #0000AA) */
+  VTermColor c4;
+  vterm_state_get_palette_color(vterm_obtain_state(p0->vt), 4, &c4);
+  assert(c4.rgb.red == 0x81 && c4.rgb.green == 0xA1 && c4.rgb.blue == 0xC1);
 
   /* Full libvterm callbacks: title, cursor shape/visibility, bell, altscreen, scrollback */
   const char *meta = "\x1b]2;MyShell\x07\x1b[5 q\x1b[?25l\x07";

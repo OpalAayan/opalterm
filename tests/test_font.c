@@ -50,8 +50,10 @@ int main(void) {
   test_bitmap_blit();
 
   FontState fs;
-  assert(font_init(&fs, "monospace", 18) == 0);
+  assert(font_init(&fs, "FiraCode Nerd Font Mono", 18, 2) == 0);
   assert(fs.cell_w > 0 && fs.cell_h > 0 && fs.ascender > 0);
+  /* Regression: ensure cell_w reflects monospace ASCII advance, not max_advance. */
+  assert(fs.cell_w < fs.cell_h && fs.cell_w * 2 <= fs.cell_h + 6);
 
   FontGlyph *ga = font_render_glyph(&fs, 'A', false, false, 0, false, 1);
   assert(ga != NULL);
@@ -86,6 +88,13 @@ int main(void) {
   assert(gdbl != NULL && gcurl != NULL);
   font_glyph_free(gdbl);
   font_glyph_free(gcurl);
+
+  /* Nerd Font PUA & powerline icon rasterization + centering check. */
+  FontGlyph *gpua1 = font_render_glyph(&fs, 0xE0B0U, false, false, 0, false, 1);
+  FontGlyph *gpua2 = font_render_glyph(&fs, 0xF120U, false, false, 0, false, 1);
+  assert(gpua1 != NULL && gpua2 != NULL);
+  font_glyph_free(gpua1);
+  font_glyph_free(gpua2);
 
   int old_w = fs.cell_w;
   int old_h = fs.cell_h;

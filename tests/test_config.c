@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int main(void) {
@@ -32,6 +33,9 @@ int main(void) {
           "size = 16\n"
           "\n"
           "[terminal]\n"
+          "padding_x = 16\n"
+          "padding_y = 14\n"
+          "line_spacing = 4\n"
           "scrollback_lines = 25000\n"
           "dpms_timeout = 120\n"
           "\n"
@@ -40,13 +44,15 @@ int main(void) {
           "foreground = 0xc0caf5\n"
           "cursor_bg = 0x00ff9e64\n"
           "selection_bg = #33467c\n"
-          "tabbar_active = #7aa2f7\n");
+          "tabbar_active = #7aa2f7\n"
+          "border_color = #565f89\n");
   fclose(f);
 
   cfg = app_config_defaults();
   assert(config_load_file(&cfg, cfg_path) == 0);
   assert(strcmp(cfg.font_family, "DejaVu Sans Mono") == 0);
   assert(cfg.font_size == 16);
+  assert(cfg.padding_x == 16 && cfg.padding_y == 14 && cfg.line_spacing == 4);
   assert(cfg.scrollback_lines == 25000);
   assert(cfg.dpms_timeout_sec == 120);
   assert(cfg.default_bg == 0x001a1b26U);
@@ -54,6 +60,7 @@ int main(void) {
   assert(cfg.cursor_bg == 0x00ff9e64U);
   assert(cfg.selection_bg == 0x0033467cU);
   assert(cfg.tabbar_active == 0x007aa2f7U);
+  assert(cfg.border_color == 0x00565f89U);
 
   /* Clamping check */
   f = fopen(cfg_path, "w");
@@ -87,6 +94,27 @@ int main(void) {
   unlink(big_path);
   unlink(sym_path);
   unlink(cfg_path);
+
+  /* config.ini discovery via config_load_default (~/.config/opalterm/config.ini) */
+  char home_cfg_dir[320];
+  char home_dotcfg[280];
+  snprintf(home_dotcfg, sizeof(home_dotcfg), "%s/.config", dir);
+  snprintf(home_cfg_dir, sizeof(home_cfg_dir), "%s/.config/opalterm", dir);
+  assert(mkdir(home_dotcfg, 0700) == 0);
+  assert(mkdir(home_cfg_dir, 0700) == 0);
+  char ini_path[360];
+  snprintf(ini_path, sizeof(ini_path), "%s/config.ini", home_cfg_dir);
+  f = fopen(ini_path, "w");
+  assert(f != NULL);
+  fprintf(f, "[font]\nsize = 24\n");
+  fclose(f);
+  unsetenv("XDG_CONFIG_HOME");
+  cfg = app_config_defaults();
+  assert(config_load_default(&cfg, dir, getuid()) == 0);
+  assert(cfg.font_size == 24);
+  unlink(ini_path);
+  rmdir(home_cfg_dir);
+  rmdir(home_dotcfg);
   rmdir(dir);
 
   printf("test_config: PASS\n");

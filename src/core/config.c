@@ -167,6 +167,34 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
     return;
   }
 
+  if ((sec_term || sec_empty) && strcmp(key, "padding_x") == 0) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 0UL, 64UL, &v))
+      cfg->padding_x = (int)v;
+    else
+      LOG_WARN("config line %d: invalid padding_x '%s'\n", line_no, val);
+    return;
+  }
+
+  if ((sec_term || sec_empty) && strcmp(key, "padding_y") == 0) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 0UL, 64UL, &v))
+      cfg->padding_y = (int)v;
+    else
+      LOG_WARN("config line %d: invalid padding_y '%s'\n", line_no, val);
+    return;
+  }
+
+  if ((sec_term || sec_empty || sec_font) &&
+      strcmp(key, "line_spacing") == 0) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 0UL, 16UL, &v))
+      cfg->line_spacing = (int)v;
+    else
+      LOG_WARN("config line %d: invalid line_spacing '%s'\n", line_no, val);
+    return;
+  }
+
   if (sec_colors || sec_empty) {
     uint32_t *target = NULL;
     if (strcmp(key, "background") == 0 || strcmp(key, "default_bg") == 0)
@@ -187,6 +215,10 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
       target = &cfg->tabbar_fg;
     else if (strcmp(key, "tabbar_active") == 0)
       target = &cfg->tabbar_active;
+    else if (strcmp(key, "tabbar_active_bg") == 0)
+      target = &cfg->tabbar_active_bg;
+    else if (strcmp(key, "border_color") == 0)
+      target = &cfg->border_color;
 
     if (target) {
       strip_quotes(val);
@@ -281,32 +313,35 @@ int config_load_file(AppConfig *cfg, const char *path) {
   return 0;
 }
 
+static bool try_load_pair(AppConfig *cfg, const char *dir, const char *sub) {
+  static const char *names[] = {"config", "config.ini"};
+  char path[512];
+  for (size_t i = 0; i < 2U; i++) {
+    int n = snprintf(path, sizeof(path), "%s%s/%s", dir, sub, names[i]);
+    if (n > 0 && (size_t)n < sizeof(path) &&
+        config_load_file(cfg, path) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int config_load_default(AppConfig *cfg, const char *home_dir, uid_t target_uid) {
   if (!cfg)
     return -EINVAL;
 
-  char path[512];
-
   if (getuid() == target_uid) {
     const char *xdg = getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0] == '/') {
-      int n = snprintf(path, sizeof(path), "%s/opalterm/config", xdg);
-      if (n > 0 && (size_t)n < sizeof(path) &&
-          config_load_file(cfg, path) == 0) {
-        return 0;
-      }
-    }
-  }
-
-  if (home_dir && home_dir[0] == '/') {
-    int n = snprintf(path, sizeof(path), "%s/.config/opalterm/config", home_dir);
-    if (n > 0 && (size_t)n < sizeof(path) &&
-        config_load_file(cfg, path) == 0) {
+    if (xdg && xdg[0] == '/' && try_load_pair(cfg, xdg, "/opalterm"))
       return 0;
-    }
   }
 
-  if (config_load_file(cfg, "/etc/opalterm/config") == 0)
+  if (home_dir && home_dir[0] == '/' &&
+      try_load_pair(cfg, home_dir, "/.config/opalterm")) {
+    return 0;
+  }
+
+  if (try_load_pair(cfg, "/etc/opalterm", ""))
     return 0;
 
   return 0;

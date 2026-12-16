@@ -23,7 +23,7 @@ Minimal, rootless KMS/DRM terminal multiplexer written in modular C11. Renders d
 ### Arch Linux
 
 ```sh
-sudo pacman -S libdrm freetype2 fontconfig libvterm seatd systemd-libs libxkbcommon
+sudo pacman -S libdrm freetype2 fontconfig libvterm seatd systemd-libs libxkbcommon ttf-firacode-nerd
 ```
 
 ### Debian / Ubuntu
@@ -85,7 +85,7 @@ opalterm --run-gui <cmd...>     # Suspend DRM/input, launch Wayland/X compositor
 
 ## Configuration
 
-Copy [docs/config.example](docs/config.example) to `~/.config/opalterm/config` (or `/etc/opalterm/config`) to customize font family/size, scrollback depth, idle DPMS timeout, and colors.
+Copy [docs/config.example](docs/config.example) to `~/.config/opalterm/config` (or `~/.config/opalterm/config.ini` or `/etc/opalterm/config`) to customize font family (`FiraCode Nerd Font Mono` by default), size, padding, line spacing, scrollback depth, idle DPMS timeout, and colors.
 
 ## Documentation
 

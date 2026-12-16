@@ -436,6 +436,21 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
                   (uint8_t)((mux->cfg->default_bg >> 8) & 0xFFU),
                   (uint8_t)(mux->cfg->default_bg & 0xFFU));
   vterm_state_set_default_colors(vtstate, &def_fg, &def_bg);
+  vterm_state_set_bold_highbright(vtstate, 1);
+
+  static const uint32_t nord_ansi[16] = {
+      0x3B4252U, 0xBF616AU, 0xA3BE8CU, 0xEBCB8BU,
+      0x81A1C1U, 0xB48EADU, 0x88C0D0U, 0xE5E9F0U,
+      0x4C566AU, 0xBF616AU, 0xA3BE8CU, 0xEBCB8BU,
+      0x81A1C1U, 0xB48EADU, 0x8FBCBBU, 0xECEFF4U,
+  };
+  for (int i = 0; i < 16; i++) {
+    VTermColor pcol;
+    uint32_t c = nord_ansi[i];
+    vterm_color_rgb(&pcol, (uint8_t)((c >> 16) & 0xFFU),
+                    (uint8_t)((c >> 8) & 0xFFU), (uint8_t)(c & 0xFFU));
+    vterm_state_set_palette_color(vtstate, i, &pcol);
+  }
 
   pane->vtscreen = vterm_obtain_screen(pane->vt);
   vterm_screen_enable_altscreen(pane->vtscreen, 1);
@@ -470,8 +485,10 @@ Mux *mux_create(Eloop *el, const AppConfig *cfg, uint32_t screen_w,
   if (!el || !cfg || !spawn_opts || cell_w <= 0 || cell_h <= 0)
     return NULL;
 
-  int cols = (int)screen_w / cell_w;
-  int rows = ((int)screen_h / cell_h) - 1;
+  TermMetrics tm =
+      app_compute_metrics(screen_w, screen_h, cell_w, cell_h, cfg);
+  int cols = tm.grid_cols;
+  int rows = tm.grid_rows;
   if (cols < 2 || rows < 1) {
     LOG_FATAL("Grid too small: %dx%d\n", cols, rows);
     return NULL;
@@ -551,8 +568,10 @@ int mux_new_tab(Mux *mux) {
     mux->cap_tabs = new_cap;
   }
 
-  int total_cols = (int)mux->screen_w / mux->cell_w;
-  int rows = ((int)mux->screen_h / mux->cell_h) - 1;
+  TermMetrics tm = app_compute_metrics(mux->screen_w, mux->screen_h,
+                                       mux->cell_w, mux->cell_h, mux->cfg);
+  int total_cols = tm.grid_cols;
+  int rows = tm.grid_rows;
 
   Tab *tab = calloc(1, sizeof(*tab));
   if (!tab)
@@ -695,8 +714,10 @@ int mux_resize(Mux *mux, uint32_t screen_w, uint32_t screen_h, int cell_w,
   if (!mux || cell_w <= 0 || cell_h <= 0)
     return -EINVAL;
 
-  int total_cols = (int)screen_w / cell_w;
-  int total_rows = ((int)screen_h / cell_h) - 1;
+  TermMetrics tm =
+      app_compute_metrics(screen_w, screen_h, cell_w, cell_h, mux->cfg);
+  int total_cols = tm.grid_cols;
+  int total_rows = tm.grid_rows;
   if (total_cols < 4 || total_rows < 4)
     return -EINVAL;
 

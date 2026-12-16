@@ -21,7 +21,8 @@ typedef struct {
   uint8_t underline;
   uint8_t strike;
   uint8_t cursor_style; /* 0=none, 1=block, 2=underline, 3=bar_left */
-  uint8_t dirty;        /* 2 = dirty on both double bufs; decremented on draw */
+  uint8_t tab_active;
+  uint8_t dirty; /* 2 = dirty on both double bufs; decremented on draw */
 } CachedCell;
 
 struct Renderer {
@@ -29,13 +30,14 @@ struct Renderer {
   uint32_t fb_h;
   int cell_w;
   int cell_h;
-  int grid_cols;
-  int grid_rows;
+  int tabbar_cols;
+  TermMetrics metrics;
 
   LruCache *glyph_cache;
   CachedCell *tabbar;
   CachedCell *cells;
   uint8_t needs_full_bg; /* 2 = clear full FB & margins on both double bufs */
+  uint8_t tabbar_bg_dirty;
   uint64_t last_layout_gen;
 };
 
@@ -44,7 +46,8 @@ static inline bool cell_equal(const CachedCell *a, const CachedCell *b) {
          a->cursor_color == b->cursor_color &&
          a->width_cells == b->width_cells && a->bold == b->bold &&
          a->italic == b->italic && a->underline == b->underline &&
-         a->strike == b->strike && a->cursor_style == b->cursor_style;
+         a->strike == b->strike && a->cursor_style == b->cursor_style &&
+         a->tab_active == b->tab_active;
 }
 
 static uint64_t make_glyph_key(uint32_t cp, bool bold, bool italic,
@@ -70,19 +73,19 @@ static uint32_t resolve_vterm_color(VTermScreen *vts, VTermColor c) {
 }
 
 static int alloc_grids(Renderer *r, uint32_t fb_w, uint32_t fb_h,
-                       const FontState *fs) {
+                       const FontState *fs, const AppConfig *cfg) {
   if (!fs || fs->cell_w <= 0 || fs->cell_h <= 0)
     return -EINVAL;
 
-  int cols = (int)fb_w / fs->cell_w;
-  int rows = ((int)fb_h / fs->cell_h) - 1;
-  if (cols < 1)
-    cols = 1;
-  if (rows < 1)
-    rows = 1;
+  TermMetrics tm =
+      app_compute_metrics(fb_w, fb_h, fs->cell_w, fs->cell_h, cfg);
+  int tcols = (int)fb_w / fs->cell_w;
+  if (tcols < 1)
+    tcols = 1;
 
-  CachedCell *tab = calloc((size_t)cols, sizeof(*tab));
-  CachedCell *grid = calloc((size_t)cols * (size_t)rows, sizeof(*grid));
+  CachedCell *tab = calloc((size_t)tcols, sizeof(*tab));
+  CachedCell *grid =
+      calloc((size_t)tm.grid_cols * (size_t)tm.grid_rows, sizeof(*grid));
   if (!tab || !grid) {
     free(tab);
     free(grid);
@@ -97,13 +100,14 @@ static int alloc_grids(Renderer *r, uint32_t fb_w, uint32_t fb_h,
   r->fb_h = fb_h;
   r->cell_w = fs->cell_w;
   r->cell_h = fs->cell_h;
-  r->grid_cols = cols;
-  r->grid_rows = rows;
+  r->tabbar_cols = tcols;
+  r->metrics = tm;
   render_invalidate(r);
   return 0;
 }
 
-Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs) {
+Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs,
+                        const AppConfig *cfg) {
   if (!fs || fs->cell_w <= 0 || fs->cell_h <= 0 || fb_w == 0 || fb_h == 0)
     return NULL;
 
@@ -117,7 +121,7 @@ Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs) {
     return NULL;
   }
 
-  if (alloc_grids(r, fb_w, fb_h, fs) < 0) {
+  if (alloc_grids(r, fb_w, fb_h, fs, cfg) < 0) {
     lru_destroy(r->glyph_cache);
     free(r);
     return NULL;
@@ -139,13 +143,15 @@ void render_invalidate(Renderer *r) {
   if (!r)
     return;
   r->needs_full_bg = 2;
+  r->tabbar_bg_dirty = 2;
   r->last_layout_gen = 0;
   if (r->tabbar) {
-    for (int c = 0; c < r->grid_cols; c++)
+    for (int c = 0; c < r->tabbar_cols; c++)
       r->tabbar[c].dirty = 2;
   }
   if (r->cells) {
-    size_t total = (size_t)r->grid_cols * (size_t)r->grid_rows;
+    size_t total =
+        (size_t)r->metrics.grid_cols * (size_t)r->metrics.grid_rows;
     for (size_t i = 0; i < total; i++)
       r->cells[i].dirty = 2;
   }
@@ -159,16 +165,17 @@ void render_clear_cache(Renderer *r) {
 bool render_has_dirty(const Renderer *r) {
   if (!r)
     return false;
-  if (r->needs_full_bg > 0)
+  if (r->needs_full_bg > 0 || r->tabbar_bg_dirty > 0)
     return true;
   if (r->tabbar) {
-    for (int c = 0; c < r->grid_cols; c++) {
+    for (int c = 0; c < r->tabbar_cols; c++) {
       if (r->tabbar[c].dirty > 0)
         return true;
     }
   }
   if (r->cells) {
-    size_t total = (size_t)r->grid_cols * (size_t)r->grid_rows;
+    size_t total =
+        (size_t)r->metrics.grid_cols * (size_t)r->metrics.grid_rows;
     for (size_t i = 0; i < total; i++) {
       if (r->cells[i].dirty > 0)
         return true;
@@ -178,11 +185,11 @@ bool render_has_dirty(const Renderer *r) {
 }
 
 int render_resize(Renderer *r, uint32_t fb_w, uint32_t fb_h,
-                  const FontState *fs) {
+                  const FontState *fs, const AppConfig *cfg) {
   if (!r || !fs || fb_w == 0 || fb_h == 0)
     return -EINVAL;
   lru_clear(r->glyph_cache);
-  return alloc_grids(r, fb_w, fb_h, fs);
+  return alloc_grids(r, fb_w, fb_h, fs, cfg);
 }
 
 static void fill_solid_rect(uint32_t *fb, uint32_t stride_px, int fb_w,
@@ -338,6 +345,22 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
                           const FontState *fs, Mux *mux, const AppConfig *cfg,
                           RenderRect *out_damage, size_t max_damage,
                           size_t *n_damage) {
+  int tbh = r->metrics.tabbar_h;
+  bool has_border = (tbh > fs->cell_h + 1);
+  int bar_bottom = has_border ? (tbh - 1) : tbh;
+
+  if (r->tabbar_bg_dirty > 0) {
+    fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, 0, 0,
+                    (int)r->fb_w, bar_bottom, cfg->tabbar_bg);
+    if (has_border) {
+      fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, 0,
+                      bar_bottom, (int)r->fb_w, tbh, cfg->border_color);
+    }
+    r->tabbar_bg_dirty--;
+    emit_damage(out_damage, max_damage, n_damage,
+                (RenderRect){0, 0, (int32_t)r->fb_w, (int32_t)tbh});
+  }
+
   size_t n_tabs = mux_tab_count(mux);
   size_t active_idx = mux_active_tab_index(mux);
   const Pane *apane = mux_active_pane(mux);
@@ -347,15 +370,15 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
   int badge_len = 0;
   if (apane && apane->copy.active) {
     badge_len = snprintf(badge, sizeof(badge),
-                         apane->copy.selecting ? " [COPY SEL] " : " [COPY] ");
+                         apane->copy.selecting ? " COPY SEL " : " COPY ");
   } else if (apane && apane->scroll_offset > 0) {
-    badge_len =
-        snprintf(badge, sizeof(badge), " [SCROLL +%zu] ", apane->scroll_offset);
+    badge_len = snprintf(badge, sizeof(badge), " SCROLL +%zu ",
+                         apane->scroll_offset);
   }
-  if (badge_len < 0 || badge_len > r->grid_cols)
+  if (badge_len < 0 || badge_len > r->tabbar_cols)
     badge_len = 0;
 
-  int tab_cols_limit = r->grid_cols - badge_len;
+  int tab_cols_limit = r->tabbar_cols - badge_len;
   int col = 0;
 
   for (size_t t = 0; t < n_tabs && col < tab_cols_limit; t++) {
@@ -366,21 +389,20 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
     if (tab && tab->root)
       layout_foreach_leaf(tab->root, check_bell_cb, &has_bell);
 
-    char label[40];
+    char label[48];
     int len = 0;
     if (tp && tp->title[0] != '\0') {
-      len = snprintf(label, sizeof(label),
-                     is_act ? " [%zu:%s%.14s] " : " %zu:%s%.14s ", t + 1,
-                     has_bell ? "*" : "", tp->title);
+      len = snprintf(label, sizeof(label), " %s%zu: %.18s ",
+                     has_bell ? "*" : "", t + 1, tp->title);
     } else {
-      len = snprintf(label, sizeof(label), is_act ? " [%zu%s] " : " %zu%s ",
-                     t + 1, has_bell ? "*" : "");
+      len = snprintf(label, sizeof(label), " %s%zu ", has_bell ? "*" : "",
+                     t + 1);
     }
     if (len < 0)
       continue;
 
-    uint32_t fg = is_act ? cfg->default_bg : cfg->tabbar_fg;
-    uint32_t bg = is_act ? cfg->tabbar_active : cfg->tabbar_bg;
+    uint32_t fg = is_act ? 0x00ECEFF4U : cfg->tabbar_fg;
+    uint32_t bg = is_act ? cfg->tabbar_active_bg : cfg->tabbar_bg;
     if (has_bell && !is_act)
       fg = cfg->tabbar_active;
 
@@ -391,10 +413,25 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
           .bg = bg,
           .width_cells = 1,
           .bold = is_act ? 1U : 0U,
+          .tab_active = is_act ? 1U : 0U,
       };
       if (!cell_equal(&r->tabbar[col], &next)) {
         next.dirty = 2;
         r->tabbar[col] = next;
+      }
+      col++;
+    }
+
+    if (col < tab_cols_limit) {
+      CachedCell sep = {
+          .cp = ' ',
+          .fg = cfg->tabbar_fg,
+          .bg = cfg->tabbar_bg,
+          .width_cells = 1,
+      };
+      if (!cell_equal(&r->tabbar[col], &sep)) {
+        sep.dirty = 2;
+        r->tabbar[col] = sep;
       }
       col++;
     }
@@ -413,7 +450,7 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
     }
   }
 
-  for (int k = 0; k < badge_len && col < r->grid_cols; k++, col++) {
+  for (int k = 0; k < badge_len && col < r->tabbar_cols; k++, col++) {
     CachedCell next = {
         .cp = (uint32_t)(unsigned char)badge[k],
         .fg = cfg->default_bg,
@@ -431,16 +468,26 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
   int32_t span_x1 = 0;
   int32_t span_x2 = 0;
 
-  for (int c = 0; c < r->grid_cols; c++) {
+  for (int c = 0; c < r->tabbar_cols; c++) {
     if (r->tabbar[c].dirty > 0) {
       int px_x = c * fs->cell_w;
-      draw_cached_cell(r, fb, stride_px, fs, px_x, 0, &r->tabbar[c]);
+      int cell_end = px_x + fs->cell_w;
+      if (cell_end > (int)r->fb_w)
+        cell_end = (int)r->fb_w;
+
+      fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x, 0,
+                      cell_end, bar_bottom, r->tabbar[c].bg);
+      draw_cached_cell(r, fb, stride_px, fs, px_x, r->metrics.tab_text_y,
+                       &r->tabbar[c]);
+      if (r->tabbar[c].tab_active && bar_bottom >= fs->cell_h + 2) {
+        fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x,
+                        bar_bottom - 2, cell_end, bar_bottom,
+                        cfg->tabbar_active);
+      }
       r->tabbar[c].dirty--;
 
       int32_t x1 = (int32_t)px_x;
-      int32_t x2 = (int32_t)(px_x + fs->cell_w);
-      if (x2 > (int32_t)r->fb_w)
-        x2 = (int32_t)r->fb_w;
+      int32_t x2 = (int32_t)cell_end;
       if (!in_span) {
         in_span = true;
         span_x1 = x1;
@@ -450,13 +497,13 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
       }
     } else if (in_span) {
       emit_damage(out_damage, max_damage, n_damage,
-                  (RenderRect){span_x1, 0, span_x2, fs->cell_h});
+                  (RenderRect){span_x1, 0, span_x2, (int32_t)tbh});
       in_span = false;
     }
   }
   if (in_span) {
     emit_damage(out_damage, max_damage, n_damage,
-                (RenderRect){span_x1, 0, span_x2, fs->cell_h});
+                (RenderRect){span_x1, 0, span_x2, (int32_t)tbh});
   }
 }
 
@@ -478,17 +525,19 @@ static void draw_split_divider_cb(const LayoutNode *split, void *ud) {
     return;
 
   if (split->kind == LAYOUT_SPLIT_V) {
-    int div_x = split->second->rect.col * fs->cell_w;
-    int y1 = fs->cell_h + split->rect.row * fs->cell_h;
-    int y2 = fs->cell_h + (split->rect.row + split->rect.rows) * fs->cell_h;
+    int div_x = r->metrics.work_x + split->second->rect.col * fs->cell_w;
+    int y1 = r->metrics.work_y + split->rect.row * fs->cell_h;
+    int y2 =
+        r->metrics.work_y + (split->rect.row + split->rect.rows) * fs->cell_h;
     fill_solid_rect(ctx->fb, ctx->stride_px, (int)r->fb_w, (int)r->fb_h,
-                    div_x - 1, y1, div_x + 1, y2, cfg->tabbar_active);
+                    div_x - 1, y1, div_x + 1, y2, cfg->border_color);
   } else if (split->kind == LAYOUT_SPLIT_H) {
-    int div_y = fs->cell_h + split->second->rect.row * fs->cell_h;
-    int x1 = split->rect.col * fs->cell_w;
-    int x2 = (split->rect.col + split->rect.cols) * fs->cell_w;
+    int div_y = r->metrics.work_y + split->second->rect.row * fs->cell_h;
+    int x1 = r->metrics.work_x + split->rect.col * fs->cell_w;
+    int x2 =
+        r->metrics.work_x + (split->rect.col + split->rect.cols) * fs->cell_w;
     fill_solid_rect(ctx->fb, ctx->stride_px, (int)r->fb_w, (int)r->fb_h, x1,
-                    div_y - 1, x2, div_y + 1, cfg->tabbar_active);
+                    div_y - 1, x2, div_y + 1, cfg->border_color);
   }
 }
 
@@ -520,20 +569,22 @@ static void update_leaf_cells_cb(LayoutNode *leaf, void *ud) {
   bool is_active_pane = (pane == tab->active_pane);
   int base_gx = pane->start_col_px / fs->cell_w;
   int base_gy = pane->start_row_px / fs->cell_h;
+  int gcols = r->metrics.grid_cols;
+  int grows = r->metrics.grid_rows;
 
   for (int row = 0; row < pane->term_rows; row++) {
     int gy = base_gy + row;
-    if (gy < 0 || gy >= r->grid_rows)
+    if (gy < 0 || gy >= grows)
       continue;
 
     int logical_line = row - (int)pane->scroll_offset;
 
     for (int col = 0; col < pane->term_cols; col++) {
       int gx = base_gx + col;
-      if (gx < 0 || gx >= r->grid_cols)
+      if (gx < 0 || gx >= gcols)
         continue;
 
-      size_t idx = (size_t)gy * (size_t)r->grid_cols + (size_t)gx;
+      size_t idx = (size_t)gy * (size_t)gcols + (size_t)gx;
 
       VTermScreenCell vcell;
       memset(&vcell, 0, sizeof(vcell));
@@ -610,7 +661,7 @@ static void update_leaf_cells_cb(LayoutNode *leaf, void *ud) {
         next.dirty = 2;
         r->cells[idx] = next;
 
-        if (old_w == 2 && gx + 1 < r->grid_cols)
+        if (old_w == 2 && gx + 1 < gcols)
           r->cells[idx + 1].dirty = 2;
       }
 
@@ -635,15 +686,16 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     *out_n_damage = 0;
 
   if (fs->cell_w != r->cell_w || fs->cell_h != r->cell_h) {
-    int rc = render_resize(r, r->fb_w, r->fb_h, fs);
+    int rc = render_resize(r, r->fb_w, r->fb_h, fs, cfg);
     if (rc < 0)
       return rc;
   }
 
   bool full_bg_this_frame = false;
   if (r->needs_full_bg > 0) {
-    fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, 0, 0,
-                    (int)r->fb_w, (int)r->fb_h, cfg->default_bg);
+    fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, 0,
+                    r->metrics.tabbar_h, (int)r->fb_w, (int)r->fb_h,
+                    cfg->default_bg);
     r->needs_full_bg--;
     full_bg_this_frame = true;
   }
@@ -652,10 +704,12 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
   bool layout_changed = (layout_gen != r->last_layout_gen);
   if (layout_changed) {
     r->last_layout_gen = layout_gen;
-    size_t total = (size_t)r->grid_cols * (size_t)r->grid_rows;
+    r->tabbar_bg_dirty = 2;
+    size_t total =
+        (size_t)r->metrics.grid_cols * (size_t)r->metrics.grid_rows;
     for (size_t i = 0; i < total; i++)
       r->cells[i].dirty = 2;
-    for (int c = 0; c < r->grid_cols; c++)
+    for (int c = 0; c < r->tabbar_cols; c++)
       r->tabbar[c].dirty = 2;
   }
 
@@ -674,9 +728,12 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     layout_foreach_leaf(tab->root, update_leaf_cells_cb, &lctx);
   }
 
+  int gcols = r->metrics.grid_cols;
+  int grows = r->metrics.grid_rows;
   bool any_cell_drawn = false;
-  for (int gy = 0; gy < r->grid_rows; gy++) {
-    int px_y = fs->cell_h + gy * fs->cell_h;
+
+  for (int gy = 0; gy < grows; gy++) {
+    int px_y = r->metrics.work_y + gy * fs->cell_h;
     int32_t y1 = (int32_t)px_y;
     int32_t y2 = (int32_t)(px_y + fs->cell_h);
     if (y2 > (int32_t)r->fb_h)
@@ -686,8 +743,8 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     int32_t span_x1 = 0;
     int32_t span_x2 = 0;
 
-    for (int gx = 0; gx < r->grid_cols; gx++) {
-      size_t idx = (size_t)gy * (size_t)r->grid_cols + (size_t)gx;
+    for (int gx = 0; gx < gcols; gx++) {
+      size_t idx = (size_t)gy * (size_t)gcols + (size_t)gx;
       CachedCell *c = &r->cells[idx];
       if (c->dirty == 0) {
         if (in_span) {
@@ -699,7 +756,7 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
       }
 
       if (c->width_cells > 0) {
-        int px_x = gx * fs->cell_w;
+        int px_x = r->metrics.work_x + gx * fs->cell_w;
         draw_cached_cell(r, fb, stride_px, fs, px_x, px_y, c);
         any_cell_drawn = true;
 

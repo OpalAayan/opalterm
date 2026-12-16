@@ -83,7 +83,7 @@ int main(void) {
 
   /* 2. 100 tab create/close cycles + 4-pane hotplug reflow + flood/fuzz render */
   FontState fs;
-  assert(font_init(&fs, "monospace", 16) == 0);
+  assert(font_init(&fs, "FiraCode Nerd Font Mono", 16, 2) == 0);
 
   uint32_t fb_w = 800, fb_h = 600;
   size_t max_pixels = 2560U * 1440U;
@@ -124,7 +124,7 @@ int main(void) {
   assert(mux_split_h(mux) == 0);
   assert(tab_pane_count(mux_active_tab(mux)) == 4);
 
-  Renderer *r = render_create(fb_w, fb_h, &fs);
+  Renderer *r = render_create(fb_w, fb_h, &fs, &cfg);
   assert(r != NULL);
   RenderRect dmg[64];
   size_t n_dmg = 0;
@@ -162,7 +162,7 @@ int main(void) {
   for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
     uint32_t w = modes[m][0];
     uint32_t h = modes[m][1];
-    assert(render_resize(r, w, h, &fs) == 0);
+    assert(render_resize(r, w, h, &fs, &cfg) == 0);
     assert(mux_resize(mux, w, h, fs.cell_w, fs.cell_h) == 0);
     assert(render_frame(r, buf[0], w, &fs, mux, &cfg, dmg, 64, &n_dmg) == 0);
     assert(render_frame(r, buf[1], w, &fs, mux, &cfg, dmg, 64, &n_dmg) == 0);

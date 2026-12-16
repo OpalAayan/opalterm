@@ -143,7 +143,7 @@ check:
 	done; \
 	if [ -n "$$missing" ]; then \
 		echo "Missing dependencies:$$missing"; \
-		echo "  Arch:   sudo pacman -S libdrm freetype2 fontconfig libvterm seatd systemd-libs libxkbcommon"; \
+		echo "  Arch:   sudo pacman -S libdrm freetype2 fontconfig libvterm seatd systemd-libs libxkbcommon ttf-firacode-nerd"; \
 		echo "  Debian: sudo apt install libdrm-dev libfreetype-dev libfontconfig-dev libvterm-dev libseat-dev libudev-dev libxkbcommon-dev"; \
 		echo "  Fedora: sudo dnf install libdrm-devel freetype-devel fontconfig-devel libvterm-devel libseat-devel systemd-devel libxkbcommon-devel"; \
 		exit 1; \
@@ -160,6 +160,11 @@ check:
 		echo "  [ok] seatd       available"; \
 	else \
 		echo "  [opt] seatd      not in PATH (logind/seatd required at runtime)"; \
+	fi
+	@if command -v fc-list >/dev/null 2>&1 && fc-list : family | grep -qiE "FiraCode Nerd Font Mono|Nerd Font"; then \
+		echo "  [ok] nerd-font   installed"; \
+	else \
+		echo "  [opt] nerd-font  not detected (install ttf-firacode-nerd for icons)"; \
 	fi
 
 opalterm: $(REL_OBJS)

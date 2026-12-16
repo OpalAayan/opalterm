@@ -192,7 +192,8 @@ static int app_zoom_font(App *app, int delta, bool reset) {
   if (font_resize(&app->font, target) < 0)
     return -EINVAL;
   if (app->renderer) {
-    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font,
+                  &app->cfg);
     app->pending_redraw = true;
   }
   return mux_resize(app->mux, app->drm.width, app->drm.height,
@@ -203,7 +204,8 @@ static void app_finish_resume(App *app) {
   if (app->input)
     input_wake(app->input);
   if (app->renderer && app->font_ready) {
-    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font,
+                  &app->cfg);
     app->pending_redraw = true;
   }
   if (app->mux && app->font_ready) {
@@ -330,7 +332,8 @@ static void on_udev_drm_change(void *userdata) {
   int changed = drm_reprobe(&app->drm);
   if (changed > 0) {
     if (app->renderer && app->font_ready) {
-      render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+      render_resize(app->renderer, app->drm.width, app->drm.height, &app->font,
+                    &app->cfg);
       app->pending_redraw = true;
     }
     if (app->mux && app->font_ready) {
@@ -615,11 +618,13 @@ int main(int argc, char **argv) {
     goto cleanup;
   app.drm_ready = true;
 
-  if (font_init(&app.font, app.cfg.font_family, app.cfg.font_size) < 0)
+  if (font_init(&app.font, app.cfg.font_family, app.cfg.font_size,
+                app.cfg.line_spacing) < 0)
     goto cleanup;
   app.font_ready = true;
 
-  app.renderer = render_create(app.drm.width, app.drm.height, &app.font);
+  app.renderer =
+      render_create(app.drm.width, app.drm.height, &app.font, &app.cfg);
   if (!app.renderer)
     goto cleanup;
 

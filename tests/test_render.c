@@ -25,7 +25,7 @@ int main(void) {
   assert((dimmed & 0xFFU) == 155U);
 
   FontState fs;
-  assert(font_init(&fs, "monospace", 16) == 0);
+  assert(font_init(&fs, "FiraCode Nerd Font Mono", 16, 2) == 0);
 
   uint32_t fb_w = 640;
   uint32_t fb_h = 360;
@@ -55,7 +55,7 @@ int main(void) {
                         on_mux_empty, NULL);
   assert(mux != NULL);
 
-  Renderer *r = render_create(fb_w, fb_h, &fs);
+  Renderer *r = render_create(fb_w, fb_h, &fs, &cfg);
   assert(r != NULL);
 
   Pane *pane = mux_active_pane(mux);
@@ -126,7 +126,7 @@ int main(void) {
 
   /* Resize / font zoom path. */
   assert(font_resize(&fs, 22) == 0);
-  assert(render_resize(r, fb_w, fb_h, &fs) == 0);
+  assert(render_resize(r, fb_w, fb_h, &fs, &cfg) == 0);
   assert(mux_resize(mux, fb_w, fb_h, fs.cell_w, fs.cell_h) == 0);
   assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
          0);

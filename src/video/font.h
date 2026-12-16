@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define FONT_MAX_FALLBACKS 16
+#define FONT_MAX_FALLBACKS 32
 
 typedef struct {
   FT_Library lib;
@@ -21,6 +21,7 @@ typedef struct {
 
   char *family;
   int px_size;
+  int line_spacing;
   int cell_w;
   int cell_h;
   int ascender;
@@ -36,7 +37,8 @@ typedef struct {
 } FontGlyph;
 
 /* Initialize Fontconfig + FreeType faces for family (NULL -> "monospace"). */
-int font_init(FontState *fs, const char *family, int px_size);
+int font_init(FontState *fs, const char *family, int px_size,
+              int line_spacing);
 
 /* Resize all loaded faces and recompute terminal cell metrics. */
 int font_resize(FontState *fs, int px_size);

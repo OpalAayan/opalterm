@@ -14,14 +14,15 @@ typedef struct Renderer Renderer;
 /* Allocate stateful renderer with bounded O(1) glyph cache and 2-frame
  * dirty-cell diff tracking for framebuffer dimensions (fb_w x fb_h).
  */
-Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs);
+Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs,
+                        const AppConfig *cfg);
 
 /* Destroy renderer, LRU glyph cache, and dirty grid buffers. */
 void render_destroy(Renderer *r);
 
 /* Clear glyph cache and reallocate grid buffers after font zoom or modeset. */
 int render_resize(Renderer *r, uint32_t fb_w, uint32_t fb_h,
-                  const FontState *fs);
+                  const FontState *fs, const AppConfig *cfg);
 
 /* Force full redraw across both double buffers on subsequent frames. */
 void render_invalidate(Renderer *r);

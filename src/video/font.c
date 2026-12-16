@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define FONT_MIN_PX 8
 #define FONT_MAX_PX 72
@@ -55,28 +56,40 @@ static void compute_metrics(FontState *fs) {
     return;
 
   const FT_Size_Metrics *m = &face->size->metrics;
-  int cw = (int)(m->max_advance >> 6);
-  if (cw <= 0) {
-    FT_UInt idx = FT_Get_Char_Index(face, 'M');
-    if (idx == 0)
-      idx = FT_Get_Char_Index(face, '0');
-    if (idx != 0 && FT_Load_Glyph(face, idx, FT_LOAD_DEFAULT) == 0)
-      cw = (int)(face->glyph->advance.x >> 6);
+
+  /* Measure true ASCII advance rather than m->max_advance (Nerd Fonts have
+   * 2x-3x wider max_advance for icons/ligatures).
+   */
+  int cw = 0;
+  static const uint32_t sample_chars[] = {'0', 'M', 'x', 'a'};
+  for (size_t i = 0; i < 4U && cw <= 0; i++) {
+    FT_UInt idx = FT_Get_Char_Index(face, sample_chars[i]);
+    if (idx != 0 &&
+        FT_Load_Glyph(face, idx, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
+      cw = (int)((face->glyph->advance.x + 32) >> 6);
+    }
   }
+  if (cw <= 0)
+    cw = (int)(m->max_advance >> 6);
   if (cw <= 0)
     cw = fs->px_size / 2;
   if (cw <= 0)
     cw = 8;
 
-  int ch = (int)(m->height >> 6);
-  int asc = (int)(m->ascender >> 6);
-  int desc = (int)(-(m->descender >> 6));
-  if (ch < asc + desc)
-    ch = asc + desc;
-  if (ch <= 0)
-    ch = fs->px_size + 4;
-  if (asc <= 0)
-    asc = (ch * 4) / 5;
+  int raw_asc = (int)((m->ascender + 32) >> 6);
+  int raw_desc = (int)((-m->descender + 32) >> 6);
+  int raw_h = (int)((m->height + 32) >> 6);
+  if (raw_h < raw_asc + raw_desc)
+    raw_h = raw_asc + raw_desc;
+  if (raw_h <= 0)
+    raw_h = fs->px_size + 4;
+  if (raw_asc <= 0)
+    raw_asc = (raw_h * 4) / 5;
+
+  int ls = fs->line_spacing > 0 ? fs->line_spacing : 0;
+  int ch = raw_h + ls;
+  int leading = ch - (raw_asc + raw_desc);
+  int asc = raw_asc + (leading > 0 ? leading / 2 : 0);
   if (asc > ch)
     asc = ch;
 
@@ -157,15 +170,101 @@ static FT_Face match_fc_variant(FT_Library lib, const char *fam, int px_size,
   return out_face;
 }
 
+static bool fc_family_installed(const char *candidate, int px_size,
+                                char *out_file, size_t out_sz,
+                                int *out_index) {
+  FcPattern *pat = FcPatternBuild(NULL, FC_FAMILY, FcTypeString, candidate,
+                                  FC_WEIGHT, FcTypeInteger, FC_WEIGHT_REGULAR,
+                                  FC_SLANT, FcTypeInteger, FC_SLANT_ROMAN,
+                                  FC_PIXEL_SIZE, FcTypeDouble, (double)px_size,
+                                  NULL);
+  if (!pat)
+    return false;
+
+  FcConfigSubstitute(NULL, pat, FcMatchPattern);
+  FcDefaultSubstitute(pat);
+
+  bool matched = false;
+  FcResult res = FcResultMatch;
+  FcPattern *m = FcFontMatch(NULL, pat, &res);
+  if (m) {
+    FcChar8 *mfam = NULL;
+    FcChar8 *mfile = NULL;
+    int midx = 0;
+    if (FcPatternGetString(m, FC_FAMILY, 0, &mfam) == FcResultMatch && mfam &&
+        FcPatternGetString(m, FC_FILE, 0, &mfile) == FcResultMatch && mfile) {
+      if (strcasecmp((const char *)mfam, candidate) == 0 ||
+          strncasecmp((const char *)mfam, candidate, strlen(candidate)) == 0) {
+        FcPatternGetInteger(m, FC_INDEX, 0, &midx);
+        if (out_file && out_sz > 0)
+          snprintf(out_file, out_sz, "%s", (const char *)mfile);
+        if (out_index)
+          *out_index = midx;
+        matched = true;
+      }
+    }
+    FcPatternDestroy(m);
+  }
+  FcPatternDestroy(pat);
+  return matched;
+}
+
+static void try_append_fallback_family(FontState *fs, const char *cand,
+                                       FontSpec *seen, size_t *num_seen,
+                                       size_t seen_cap) {
+  if (fs->num_fallbacks >= FONT_MAX_FALLBACKS || *num_seen >= seen_cap)
+    return;
+
+  char file[512];
+  int index = 0;
+  if (!fc_family_installed(cand, fs->px_size, file, sizeof(file), &index))
+    return;
+  if (spec_seen(seen, *num_seen, file, index))
+    return;
+
+  FT_Face face = NULL;
+  if (FT_New_Face(fs->lib, file, (FT_Long)index, &face) != 0)
+    return;
+  if (set_face_pixel_size(face, fs->px_size) != 0) {
+    FT_Done_Face(face);
+    return;
+  }
+  fs->fallbacks[fs->num_fallbacks++] = face;
+  seen[*num_seen].path = strdup(file);
+  seen[*num_seen].index = index;
+  (*num_seen)++;
+}
+
 static int load_faces_fontconfig(FontState *fs) {
   if (!FcInit()) {
     LOG_WARN("FcInit() failed.\n");
     return -1;
   }
 
-  const char *fam = (fs->family && fs->family[0]) ? fs->family : "monospace";
+  const char *req_fam =
+      (fs->family && fs->family[0]) ? fs->family : "FiraCode Nerd Font Mono";
+  const char *eff_fam = req_fam;
 
-  FcPattern *pat = FcNameParse((const FcChar8 *)fam);
+  if (strcmp(req_fam, "monospace") == 0 ||
+      strcasecmp(req_fam, "FiraCode Nerd Font Mono") == 0) {
+    static const char *nerd_candidates[] = {
+        "FiraCode Nerd Font Mono",
+        "JetBrainsMono Nerd Font Mono",
+        "JetBrainsMono Nerd Font",
+        "FiraCode Nerd Font",
+        NULL,
+    };
+    const char *picked = NULL;
+    for (size_t i = 0; nerd_candidates[i]; i++) {
+      if (fc_family_installed(nerd_candidates[i], fs->px_size, NULL, 0, NULL)) {
+        picked = nerd_candidates[i];
+        break;
+      }
+    }
+    eff_fam = picked ? picked : "monospace";
+  }
+
+  FcPattern *pat = FcNameParse((const FcChar8 *)eff_fam);
   if (!pat)
     return -ENOMEM;
 
@@ -178,12 +277,12 @@ static int load_faces_fontconfig(FontState *fs) {
   FcResult fc_res = FcResultMatch;
   FcFontSet *set = FcFontSort(NULL, pat, FcTrue, NULL, &fc_res);
 
-  FontSpec seen[FONT_MAX_FALLBACKS + 2];
+  FontSpec seen[FONT_MAX_FALLBACKS + 8];
   size_t num_seen = 0;
   memset(seen, 0, sizeof(seen));
 
   if (set) {
-    for (int i = 0; i < set->nfont; i++) {
+    for (int i = 0; i < set->nfont && num_seen < FONT_MAX_FALLBACKS + 4; i++) {
       FcPattern *prep = FcFontRenderPrepare(NULL, pat, set->fonts[i]);
       if (!prep)
         continue;
@@ -204,6 +303,18 @@ static int load_faces_fontconfig(FontState *fs) {
                 seen[num_seen].path = strdup(cfile);
                 seen[num_seen].index = index;
                 num_seen++;
+
+                /* Guarantee Nerd Font symbol fallbacks are searched early. */
+                static const char *nerd_fb[] = {
+                    "Symbols Nerd Font Mono",
+                    "FiraCode Nerd Font Mono",
+                    "JetBrainsMono Nerd Font",
+                    NULL,
+                };
+                for (size_t nf = 0; nerd_fb[nf]; nf++) {
+                  try_append_fallback_family(fs, nerd_fb[nf], seen, &num_seen,
+                                             FONT_MAX_FALLBACKS + 4);
+                }
               } else if (fs->num_fallbacks < FONT_MAX_FALLBACKS) {
                 fs->fallbacks[fs->num_fallbacks++] = face;
                 seen[num_seen].path = strdup(cfile);
@@ -230,13 +341,14 @@ static int load_faces_fontconfig(FontState *fs) {
   if (fs->face_reg) {
     const char *reg_path = num_seen > 0 ? seen[0].path : NULL;
     int reg_idx = num_seen > 0 ? seen[0].index : 0;
-    fs->face_bold = match_fc_variant(fs->lib, fam, fs->px_size, FC_WEIGHT_BOLD,
-                                     FC_SLANT_ROMAN, reg_path, reg_idx);
+    fs->face_bold =
+        match_fc_variant(fs->lib, eff_fam, fs->px_size, FC_WEIGHT_BOLD,
+                         FC_SLANT_ROMAN, reg_path, reg_idx);
     fs->face_italic =
-        match_fc_variant(fs->lib, fam, fs->px_size, FC_WEIGHT_REGULAR,
+        match_fc_variant(fs->lib, eff_fam, fs->px_size, FC_WEIGHT_REGULAR,
                          FC_SLANT_ITALIC, reg_path, reg_idx);
     fs->face_bold_italic =
-        match_fc_variant(fs->lib, fam, fs->px_size, FC_WEIGHT_BOLD,
+        match_fc_variant(fs->lib, eff_fam, fs->px_size, FC_WEIGHT_BOLD,
                          FC_SLANT_ITALIC, reg_path, reg_idx);
   }
 
@@ -246,17 +358,19 @@ static int load_faces_fontconfig(FontState *fs) {
   return fs->face_reg ? 0 : -ENOENT;
 }
 
-int font_init(FontState *fs, const char *family, int px_size) {
+int font_init(FontState *fs, const char *family, int px_size,
+              int line_spacing) {
   if (!fs)
     return -EINVAL;
   memset(fs, 0, sizeof(*fs));
 
-  const char *fam = (family && family[0]) ? family : "monospace";
+  const char *fam = (family && family[0]) ? family : "FiraCode Nerd Font Mono";
   fs->family = strdup(fam);
   if (!fs->family)
     return -ENOMEM;
 
   fs->px_size = clamp_px(px_size);
+  fs->line_spacing = line_spacing;
 
   if (FT_Init_FreeType(&fs->lib) != 0) {
     LOG_ERR("FT_Init_FreeType failed\n");
@@ -506,17 +620,32 @@ FontGlyph *font_render_glyph(const FontState *fs, uint32_t codepoint,
                                              &synth_bold, &synth_italic);
     if (face) {
       FT_UInt gidx = FT_Get_Char_Index(face, codepoint);
-      if (gidx != 0 && FT_Load_Glyph(face, gidx, FT_LOAD_DEFAULT) == 0) {
+      if (gidx != 0 &&
+          FT_Load_Glyph(face, gidx, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) ==
+              0) {
         if (synth_italic && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
           FT_Matrix shear = {.xx = 0x10000L, .xy = 0x0366AL, .yx = 0, .yy = 0x10000L};
           FT_Outline_Transform(&face->glyph->outline, &shear);
         }
         if (synth_bold && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
           FT_GlyphSlot_Embolden(face->glyph);
-        if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) == 0) {
+        if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_LIGHT) == 0) {
           FT_GlyphSlot slot = face->glyph;
           int dst_x = slot->bitmap_left;
           int dst_y = fs->ascender - slot->bitmap_top;
+
+          bool is_icon =
+              (codepoint >= 0xE000U && codepoint <= 0xF8FFU) ||
+              (codepoint >= 0xF0000U && codepoint <= 0xFFFFDU) ||
+              (codepoint >= 0x23FBU && codepoint <= 0x23FEU) ||
+              codepoint == 0x2B58U;
+          if (is_icon) {
+            if (dst_x < 0 || dst_x + (int)slot->bitmap.width > gw)
+              dst_x = (gw - (int)slot->bitmap.width) / 2;
+            if (dst_y < 0 || dst_y + (int)slot->bitmap.rows > gh)
+              dst_y = (gh - (int)slot->bitmap.rows) / 2;
+          }
+
           font_blit_ft_bitmap(&slot->bitmap, g->alpha, gw, gh, dst_x, dst_y);
         }
       }
