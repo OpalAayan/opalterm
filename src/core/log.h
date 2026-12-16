@@ -1,6 +1,7 @@
 #ifndef OPALTERM_CORE_LOG_H
 #define OPALTERM_CORE_LOG_H
 
+#include <stdarg.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -20,6 +21,9 @@ int runtime_dir_open(uid_t target_uid, gid_t target_gid, char *out_path,
  */
 void log_init_dirfd(int dir_fd, uid_t target_uid, gid_t target_gid);
 void log_close(void);
+
+__attribute__((format(printf, 2, 0))) void
+log_vmsg(const char *level, const char *fmt, va_list ap);
 
 __attribute__((format(printf, 2, 3))) void
 log_msg(const char *level, const char *fmt, ...);

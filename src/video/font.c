@@ -17,6 +17,25 @@ static const char *const g_font_fallbacks[] = {
     "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     NULL};
 
+static int font_apply_size(FontState *font, int px_size) {
+  if (FT_Set_Pixel_Sizes(font->face, 0, (FT_UInt)px_size))
+    return -1;
+  if (FT_Load_Char(font->face, 'M', FT_LOAD_DEFAULT))
+    return -1;
+
+  int cw = (int)(font->face->glyph->advance.x >> 6);
+  int ch = (int)(font->face->size->metrics.height >> 6);
+  int asc = (int)(font->face->size->metrics.ascender >> 6);
+  if (cw <= 0 || ch <= 0)
+    return -1;
+
+  font->px_size = px_size;
+  font->cell_w = cw;
+  font->cell_h = ch;
+  font->ascender = asc;
+  return 0;
+}
+
 int font_init(FontState *font, const AppConfig *cfg) {
   if (!font || !cfg || cfg->font_size <= 0)
     return -EINVAL;
@@ -53,25 +72,44 @@ int font_init(FontState *font, const AppConfig *cfg) {
     return -1;
   }
 
-  FT_Set_Pixel_Sizes(font->face, 0, (FT_UInt)cfg->font_size);
-  if (FT_Load_Char(font->face, 'M', FT_LOAD_DEFAULT)) {
-    LOG_FATAL("FT_Load_Char('M') failed.\n");
+  if (font_apply_size(font, cfg->font_size) < 0) {
+    LOG_FATAL("Invalid font metrics for size %dpx\n", cfg->font_size);
     font_destroy(font);
     return -1;
   }
 
-  font->cell_w = (int)(font->face->glyph->advance.x >> 6);
-  font->cell_h = (int)(font->face->size->metrics.height >> 6);
-  font->ascender = (int)(font->face->size->metrics.ascender >> 6);
-
-  if (font->cell_w <= 0 || font->cell_h <= 0) {
-    LOG_FATAL("Invalid font metrics: %dx%d\n", font->cell_w, font->cell_h);
-    font_destroy(font);
-    return -1;
-  }
-
-  LOG_INFO("Font: %s @ %dpx cell %dx%d (asc=%d)\n", found, cfg->font_size,
+  LOG_INFO("Font: %s @ %dpx cell %dx%d (asc=%d)\n", found, font->px_size,
            font->cell_w, font->cell_h, font->ascender);
+  return 0;
+}
+
+int font_resize(FontState *font, int new_px_size) {
+  if (!font || !font->face)
+    return -EINVAL;
+
+  if (new_px_size < 10)
+    new_px_size = 10;
+  if (new_px_size > 72)
+    new_px_size = 72;
+  if (new_px_size == font->px_size)
+    return 0;
+
+  int old_size = font->px_size;
+  int old_w = font->cell_w;
+  int old_h = font->cell_h;
+  int old_asc = font->ascender;
+
+  if (font_apply_size(font, new_px_size) < 0) {
+    font_apply_size(font, old_size);
+    font->px_size = old_size;
+    font->cell_w = old_w;
+    font->cell_h = old_h;
+    font->ascender = old_asc;
+    return -1;
+  }
+
+  LOG_INFO("Font resized to %dpx cell %dx%d\n", font->px_size, font->cell_w,
+           font->cell_h);
   return 0;
 }
 

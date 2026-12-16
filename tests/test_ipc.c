@@ -16,7 +16,22 @@ typedef struct {
   Eloop *el;
   int cmd_count;
   bool saw_new_tab;
+  int gui_acquire_count;
+  int gui_release_count;
 } IpcTestCtx;
+
+static int on_gui_acquire(char *err_buf, size_t err_sz, void *ud) {
+  (void)err_buf;
+  (void)err_sz;
+  IpcTestCtx *ctx = ud;
+  ctx->gui_acquire_count++;
+  return 0;
+}
+
+static void on_gui_release(void *ud) {
+  IpcTestCtx *ctx = ud;
+  ctx->gui_release_count++;
+}
 
 static int on_cmd(const char *cmd, char *err_buf, size_t err_sz, void *ud) {
   IpcTestCtx *ctx = ud;
@@ -64,6 +79,7 @@ int main(void) {
   IpcServer *srv = ipc_server_create(el, dir_fd, dir, getuid(), getgid(),
                                      on_cmd, &ctx);
   assert(srv != NULL);
+  ipc_server_set_gui_cbs(srv, on_gui_acquire, on_gui_release);
 
   const char *sock_path = ipc_server_socket_path(srv);
   struct stat st;
@@ -109,6 +125,47 @@ int main(void) {
   n = read(stalled_fd, reply, sizeof(reply) - 1);
   assert(n > 0 && strcmp(reply, "ERR timeout\n") == 0);
   close(stalled_fd);
+
+  /* 5. GUI lease acquire/reject-second/explicit-release */
+  int gui1 = connect_unix(sock_path);
+  assert(write(gui1, "--gui-acquire\n", 14) == 14);
+  for (int i = 0; i < 20 && ctx.gui_acquire_count < 1; i++)
+    eloop_dispatch_once(el, 20);
+  assert(ctx.gui_acquire_count == 1);
+  memset(reply, 0, sizeof(reply));
+  n = read(gui1, reply, sizeof(reply) - 1);
+  assert(n > 0 && strcmp(reply, "OK\n") == 0);
+
+  int gui2 = connect_unix(sock_path);
+  assert(write(gui2, "--gui-acquire\n", 14) == 14);
+  for (int i = 0; i < 10; i++)
+    eloop_dispatch_once(el, 10);
+  memset(reply, 0, sizeof(reply));
+  n = read(gui2, reply, sizeof(reply) - 1);
+  assert(n > 0 && strncmp(reply, "ERR ", 4) == 0);
+  close(gui2);
+
+  assert(write(gui1, "--gui-release\n", 14) == 14);
+  for (int i = 0; i < 20 && ctx.gui_release_count < 1; i++)
+    eloop_dispatch_once(el, 20);
+  assert(ctx.gui_release_count == 1);
+  memset(reply, 0, sizeof(reply));
+  n = read(gui1, reply, sizeof(reply) - 1);
+  assert(n > 0 && strcmp(reply, "OK\n") == 0);
+  close(gui1);
+
+  /* 6. GUI lease crash fail-safe: closing lease fd without release triggers release cb */
+  int gui3 = connect_unix(sock_path);
+  assert(write(gui3, "--gui-acquire\n", 14) == 14);
+  for (int i = 0; i < 20 && ctx.gui_acquire_count < 2; i++)
+    eloop_dispatch_once(el, 20);
+  memset(reply, 0, sizeof(reply));
+  n = read(gui3, reply, sizeof(reply) - 1);
+  assert(n > 0 && strcmp(reply, "OK\n") == 0);
+  close(gui3);
+  for (int i = 0; i < 20 && ctx.gui_release_count < 2; i++)
+    eloop_dispatch_once(el, 20);
+  assert(ctx.gui_release_count == 2);
 
   eloop_del_timer(el, stop_t);
   ipc_server_destroy(srv);

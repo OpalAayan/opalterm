@@ -1,6 +1,7 @@
 #include "mux/mux.h"
 
 #include "core/log.h"
+#include "input/keymap.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -68,6 +69,22 @@ static void pane_destroy(Pane *pane) {
   free(pane);
 }
 
+static void pane_apply_geometry(Pane *pane, int rows, int cols,
+                                int start_col_px, int start_row_px, int cell_w,
+                                int cell_h) {
+  pane->term_rows = rows;
+  pane->term_cols = cols;
+  pane->start_col_px = start_col_px;
+  pane->start_row_px = start_row_px;
+  if (pane->vt)
+    vterm_set_size(pane->vt, rows, cols);
+  if (pane->pty) {
+    pty_resize(pane->pty, (unsigned short)rows, (unsigned short)cols,
+               (unsigned short)(cols * cell_w),
+               (unsigned short)(rows * cell_h));
+  }
+}
+
 static void mux_remove_pane(Mux *mux, Tab *tab, int pane_idx) {
   if (!mux || !tab || pane_idx < 0 || pane_idx >= tab->num_panes)
     return;
@@ -82,26 +99,20 @@ static void mux_remove_pane(Mux *mux, Tab *tab, int pane_idx) {
     tab->panes[1] = NULL;
     tab->num_panes = 1;
     tab->active_pane = 0;
+    tab->split_dir = SPLIT_NONE;
 
     Pane *surv = tab->panes[0];
     if (surv) {
       int total_cols = (int)mux->screen_w / mux->cell_w;
-      surv->start_col_px = 0;
-      surv->term_cols = total_cols;
-      if (surv->vt)
-        vterm_set_size(surv->vt, tab->term_rows, total_cols);
-      if (surv->pty) {
-        pty_resize(surv->pty, (unsigned short)tab->term_rows,
-                   (unsigned short)total_cols,
-                   (unsigned short)(total_cols * mux->cell_w),
-                   (unsigned short)(tab->term_rows * mux->cell_h));
-      }
+      int total_rows = ((int)mux->screen_h / mux->cell_h) - 1;
+      tab->term_rows = total_rows;
+      pane_apply_geometry(surv, total_rows, total_cols, 0, 0, mux->cell_w,
+                          mux->cell_h);
     }
     mux->need_render = true;
     return;
   }
 
-  /* Tab has no remaining panes: close and compact tab list */
   size_t tab_idx = mux->num_tabs;
   for (size_t i = 0; i < mux->num_tabs; i++) {
     if (mux->tabs[i] == tab) {
@@ -155,7 +166,8 @@ static void on_pty_eof(Pty *pty, void *userdata) {
   }
 }
 
-static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px) {
+static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
+                         int start_row_px) {
   Mux *mux = tab->mux;
   Pane *pane = calloc(1, sizeof(*pane));
   if (!pane)
@@ -165,6 +177,7 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px) {
   pane->term_cols = cols;
   pane->term_rows = rows;
   pane->start_col_px = start_col_px;
+  pane->start_row_px = start_row_px;
 
   pane->vt = vterm_new(rows, cols);
   if (!pane->vt) {
@@ -198,8 +211,9 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px) {
     return NULL;
   }
 
-  LOG_INFO("Pane spawned (PID %d), cols=%d, start_col=%dpx.\n",
-           (int)pty_child_pid(pane->pty), cols, start_col_px);
+  LOG_INFO("Pane spawned (PID %d), %dx%d at (%dpx,%dpx).\n",
+           (int)pty_child_pid(pane->pty), cols, rows, start_col_px,
+           start_row_px);
   return pane;
 }
 
@@ -309,8 +323,9 @@ int mux_new_tab(Mux *mux) {
   tab->term_rows = rows;
   tab->num_panes = 1;
   tab->active_pane = 0;
+  tab->split_dir = SPLIT_NONE;
 
-  tab->panes[0] = pane_create(tab, rows, total_cols, 0);
+  tab->panes[0] = pane_create(tab, rows, total_cols, 0, 0);
   if (!tab->panes[0]) {
     free(tab);
     return -1;
@@ -355,28 +370,56 @@ int mux_split_v(Mux *mux) {
   if (left_cols < 2 || right_cols < 2)
     return -EINVAL;
 
-  left->term_cols = left_cols;
-  vterm_set_size(left->vt, tab->term_rows, left_cols);
-  pty_resize(left->pty, (unsigned short)tab->term_rows,
-             (unsigned short)left_cols,
-             (unsigned short)(left_cols * mux->cell_w),
-             (unsigned short)(tab->term_rows * mux->cell_h));
+  pane_apply_geometry(left, tab->term_rows, left_cols, 0, 0, mux->cell_w,
+                      mux->cell_h);
 
   int right_px = left_cols * mux->cell_w;
-  Pane *right = pane_create(tab, tab->term_rows, right_cols, right_px);
+  Pane *right = pane_create(tab, tab->term_rows, right_cols, right_px, 0);
   if (!right) {
-    left->term_cols = old_cols;
-    vterm_set_size(left->vt, tab->term_rows, old_cols);
-    pty_resize(left->pty, (unsigned short)tab->term_rows,
-               (unsigned short)old_cols,
-               (unsigned short)(old_cols * mux->cell_w),
-               (unsigned short)(tab->term_rows * mux->cell_h));
+    pane_apply_geometry(left, tab->term_rows, old_cols, 0, 0, mux->cell_w,
+                        mux->cell_h);
     return -1;
   }
 
   tab->panes[1] = right;
   tab->num_panes = 2;
   tab->active_pane = 1;
+  tab->split_dir = SPLIT_VERTICAL;
+  mux->need_render = true;
+  return 0;
+}
+
+int mux_split_h(Mux *mux) {
+  if (!mux || mux->num_tabs == 0)
+    return -EINVAL;
+
+  Tab *tab = mux->tabs[mux->active_tab];
+  if (tab->num_panes >= MUX_MAX_PANES)
+    return -ENOSPC;
+
+  Pane *top = tab->panes[0];
+  int old_rows = top->term_rows;
+  int top_rows = old_rows / 2;
+  int bot_rows = old_rows - top_rows;
+
+  if (top_rows < 2 || bot_rows < 2)
+    return -EINVAL;
+
+  pane_apply_geometry(top, top_rows, top->term_cols, 0, 0, mux->cell_w,
+                      mux->cell_h);
+
+  int bot_px = top_rows * mux->cell_h;
+  Pane *bot = pane_create(tab, bot_rows, top->term_cols, 0, bot_px);
+  if (!bot) {
+    pane_apply_geometry(top, old_rows, top->term_cols, 0, 0, mux->cell_w,
+                        mux->cell_h);
+    return -1;
+  }
+
+  tab->panes[1] = bot;
+  tab->num_panes = 2;
+  tab->active_pane = 1;
+  tab->split_dir = SPLIT_HORIZONTAL;
   mux->need_render = true;
   return 0;
 }
@@ -392,11 +435,79 @@ int mux_focus_pane(Mux *mux, int pane_idx) {
   return 0;
 }
 
+int mux_focus_dir(Mux *mux, MuxDir dir) {
+  if (!mux || mux->num_tabs == 0)
+    return -EINVAL;
+  Tab *tab = mux->tabs[mux->active_tab];
+  if (tab->num_panes != 2)
+    return -EINVAL;
+
+  if (tab->split_dir == SPLIT_VERTICAL) {
+    if (dir == MUX_DIR_LEFT)
+      return mux_focus_pane(mux, 0);
+    if (dir == MUX_DIR_RIGHT)
+      return mux_focus_pane(mux, 1);
+  } else if (tab->split_dir == SPLIT_HORIZONTAL) {
+    if (dir == MUX_DIR_UP)
+      return mux_focus_pane(mux, 0);
+    if (dir == MUX_DIR_DOWN)
+      return mux_focus_pane(mux, 1);
+  }
+  return -EINVAL;
+}
+
 int mux_close_active_pane(Mux *mux) {
   if (!mux || mux->num_tabs == 0)
     return -EINVAL;
   Tab *tab = mux->tabs[mux->active_tab];
   mux_remove_pane(mux, tab, tab->active_pane);
+  return 0;
+}
+
+int mux_resize(Mux *mux, uint32_t screen_w, uint32_t screen_h, int cell_w,
+               int cell_h) {
+  if (!mux || cell_w <= 0 || cell_h <= 0)
+    return -EINVAL;
+
+  int total_cols = (int)screen_w / cell_w;
+  int total_rows = ((int)screen_h / cell_h) - 1;
+  if (total_cols < 4 || total_rows < 4)
+    return -EINVAL;
+
+  mux->screen_w = screen_w;
+  mux->screen_h = screen_h;
+  mux->cell_w = cell_w;
+  mux->cell_h = cell_h;
+
+  for (size_t i = 0; i < mux->num_tabs; i++) {
+    Tab *tab = mux->tabs[i];
+    if (!tab)
+      continue;
+    tab->term_rows = total_rows;
+
+    if (tab->num_panes == 1 && tab->panes[0]) {
+      pane_apply_geometry(tab->panes[0], total_rows, total_cols, 0, 0, cell_w,
+                          cell_h);
+    } else if (tab->num_panes == 2 && tab->panes[0] && tab->panes[1]) {
+      if (tab->split_dir == SPLIT_VERTICAL) {
+        int left_cols = total_cols / 2;
+        int right_cols = total_cols - left_cols;
+        pane_apply_geometry(tab->panes[0], total_rows, left_cols, 0, 0, cell_w,
+                            cell_h);
+        pane_apply_geometry(tab->panes[1], total_rows, right_cols,
+                            left_cols * cell_w, 0, cell_w, cell_h);
+      } else if (tab->split_dir == SPLIT_HORIZONTAL) {
+        int top_rows = total_rows / 2;
+        int bot_rows = total_rows - top_rows;
+        pane_apply_geometry(tab->panes[0], top_rows, total_cols, 0, 0, cell_w,
+                            cell_h);
+        pane_apply_geometry(tab->panes[1], bot_rows, total_cols, 0,
+                            top_rows * cell_h, cell_w, cell_h);
+      }
+    }
+  }
+
+  mux->need_render = true;
   return 0;
 }
 
@@ -410,6 +521,18 @@ int mux_feed_input(Mux *mux, const char *data, size_t len) {
   if (!pane || !pane->pty)
     return -EPIPE;
   return pty_write(pane->pty, data, len);
+}
+
+void mux_handle_key(Mux *mux, const InputKeyEvent *ev) {
+  if (!mux || !ev || mux->num_tabs == 0)
+    return;
+  Tab *tab = mux->tabs[mux->active_tab];
+  if (!tab || tab->active_pane < 0 || tab->active_pane >= tab->num_panes)
+    return;
+  Pane *pane = tab->panes[tab->active_pane];
+  if (!pane || !pane->vt || !pane->pty)
+    return;
+  keymap_feed_vterm(pane->vt, pane->pty, ev);
 }
 
 void mux_handle_child_exit(Mux *mux, pid_t pid, int wait_status) {

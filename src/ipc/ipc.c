@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define IPC_MAX_CLIENTS 16
@@ -37,10 +38,14 @@ struct IpcServer {
   EloopSource *accept_src;
   uid_t allowed_uid;
   ipc_cmd_cb on_cmd;
+  ipc_gui_acquire_cb on_gui_acquire;
+  ipc_gui_release_cb on_gui_release;
   void *userdata;
   char sock_path[108];
   IpcClient *clients;
+  IpcClient *gui_lease_client;
   size_t num_clients;
+  bool destroying;
 };
 
 static const char *ipc_normalize_cmd(const char *arg) {
@@ -52,12 +57,24 @@ static const char *ipc_normalize_cmd(const char *arg) {
     return "--prev";
   if (strcmp(arg, "--split-v") == 0 || strcmp(arg, "-s") == 0)
     return "--split-v";
+  if (strcmp(arg, "--split-h") == 0 || strcmp(arg, "-sh") == 0)
+    return "--split-h";
   if (strcmp(arg, "--left") == 0 || strcmp(arg, "-l") == 0)
     return "--left";
   if (strcmp(arg, "--right") == 0 || strcmp(arg, "-r") == 0)
     return "--right";
+  if (strcmp(arg, "--up") == 0 || strcmp(arg, "-u") == 0)
+    return "--up";
+  if (strcmp(arg, "--down") == 0 || strcmp(arg, "-d") == 0)
+    return "--down";
   if (strcmp(arg, "--close") == 0 || strcmp(arg, "-c") == 0)
     return "--close";
+  if (strcmp(arg, "--zoom-in") == 0)
+    return "--zoom-in";
+  if (strcmp(arg, "--zoom-out") == 0)
+    return "--zoom-out";
+  if (strcmp(arg, "--zoom-reset") == 0)
+    return "--zoom-reset";
   return NULL;
 }
 
@@ -94,16 +111,24 @@ static void print_help(void) {
           "Usage:\n"
           "  opalterm                     Start the terminal (server mode)\n"
           "  opalterm <command>           Send IPC command to running server\n"
+          "  opalterm --run-gui <cmd...>  Suspend DRM/input, run GUI, resume\n"
           "\n"
           "IPC Commands:\n"
-          "  --new-tab, -nt               Open a new tab\n"
-          "  --next,    -n                Switch to the next tab\n"
-          "  --prev,    -p                Switch to the previous tab\n"
-          "  --split-v, -s                Split active tab vertically\n"
-          "  --left,    -l                Focus left pane\n"
-          "  --right,   -r                Focus right pane\n"
-          "  --close,   -c                Close active pane/tab\n"
-          "  --help,    -h                Show this help message\n"
+          "  --new-tab,  -nt              Open a new tab\n"
+          "  --next,     -n               Switch to the next tab\n"
+          "  --prev,     -p               Switch to the previous tab\n"
+          "  --split-v,  -s               Split active tab vertically\n"
+          "  --split-h,  -sh              Split active tab horizontally\n"
+          "  --left,     -l               Focus left pane\n"
+          "  --right,    -r               Focus right pane\n"
+          "  --up,       -u               Focus top pane\n"
+          "  --down,     -d               Focus bottom pane\n"
+          "  --close,    -c               Close active pane/tab\n"
+          "  --zoom-in                    Increase font size\n"
+          "  --zoom-out                   Decrease font size\n"
+          "  --zoom-reset                 Reset font size\n"
+          "  --run-gui,  -g <cmd...>      Launch compositor cleanly\n"
+          "  --help,     -h               Show this help message\n"
           "\n"
           "IPC: %s\n",
           sock_path);
@@ -123,6 +148,68 @@ static int send_all_nosignal(int fd, const char *buf, size_t len) {
   return 0;
 }
 
+static int client_send_and_wait(int sock, const char *line, char *reply,
+                                size_t reply_sz) {
+  if (send_all_nosignal(sock, line, strlen(line)) < 0)
+    return -1;
+
+  struct pollfd pfd = {.fd = sock, .events = POLLIN};
+  int pret = poll(&pfd, 1, IPC_REPLY_TIMEOUT_MS);
+  if (pret <= 0)
+    return -ETIMEDOUT;
+
+  ssize_t rlen = read(sock, reply, reply_sz - 1);
+  if (rlen <= 0)
+    return -EIO;
+  reply[rlen] = '\0';
+  return (strncmp(reply, "OK", 2) == 0) ? 0 : 1;
+}
+
+static int client_run_gui(int sock, int argc, char **argv) {
+  if (argc < 3 || !argv[2][0]) {
+    fprintf(stderr, "opalterm: --run-gui requires a command to execute.\n");
+    close(sock);
+    return 1;
+  }
+
+  char reply[256] = {0};
+  int rc = client_send_and_wait(sock, "--gui-acquire\n", reply, sizeof(reply));
+  if (rc != 0) {
+    if (rc == -ETIMEDOUT)
+      fprintf(stderr, "opalterm: timed out acquiring GUI lease.\n");
+    else if (reply[0])
+      fprintf(stderr, "opalterm: %s", reply);
+    else
+      fprintf(stderr, "opalterm: failed to acquire GUI lease.\n");
+    close(sock);
+    return 1;
+  }
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    perror("fork");
+    (void)client_send_and_wait(sock, "--gui-release\n", reply, sizeof(reply));
+    close(sock);
+    return 1;
+  }
+
+  if (pid == 0) {
+    /* sock has SOCK_CLOEXEC so the compositor never inherits the lease */
+    execvp(argv[2], &argv[2]);
+    perror("execvp");
+    _exit(127);
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+
+  (void)client_send_and_wait(sock, "--gui-release\n", reply, sizeof(reply));
+  close(sock);
+
+  return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+
 int ipc_try_client(int argc, char **argv) {
   if (argc >= 2 &&
       (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
@@ -130,15 +217,24 @@ int ipc_try_client(int argc, char **argv) {
     return 0;
   }
 
+  bool is_run_gui = false;
   const char *cmd = NULL;
   if (argc >= 2) {
-    cmd = ipc_normalize_cmd(argv[1]);
-    if (!cmd) {
-      fprintf(stderr,
-              "opalterm: unknown command '%s'\n"
-              "Use --help (-h) to see available commands.\n",
-              argv[1]);
-      return 1;
+    if (strcmp(argv[1], "--run-gui") == 0 || strcmp(argv[1], "-g") == 0) {
+      is_run_gui = true;
+      if (argc < 3) {
+        fprintf(stderr, "opalterm: --run-gui requires a command.\n");
+        return 1;
+      }
+    } else {
+      cmd = ipc_normalize_cmd(argv[1]);
+      if (!cmd) {
+        fprintf(stderr,
+                "opalterm: unknown command '%s'\n"
+                "Use --help (-h) to see available commands.\n",
+                argv[1]);
+        return 1;
+      }
     }
   }
 
@@ -179,43 +275,32 @@ int ipc_try_client(int argc, char **argv) {
     fprintf(stderr,
             "opalterm: server already running.\n"
             "Use --new-tab (-nt), --next (-n), --prev (-p),\n"
-            "    --left (-l), --right (-r), --close (-c),\n"
-            "    --split-v (-s), or --help (-h).\n");
+            "    --split-v (-s), --split-h (-sh), --left (-l),\n"
+            "    --right (-r), --up (-u), --down (-d),\n"
+            "    --close (-c), --run-gui (-g), or --help (-h).\n");
     close(sock);
     return 1;
   }
+
+  if (is_run_gui)
+    return client_run_gui(sock, argc, argv);
 
   char msg[64];
-  int mlen = snprintf(msg, sizeof(msg), "%s\n", cmd);
-  if (mlen <= 0 || send_all_nosignal(sock, msg, (size_t)mlen) < 0) {
-    fprintf(stderr, "opalterm: failed to send IPC command.\n");
-    close(sock);
-    return 1;
-  }
-
-  struct pollfd pfd = {.fd = sock, .events = POLLIN};
-  int pret = poll(&pfd, 1, IPC_REPLY_TIMEOUT_MS);
-  if (pret <= 0) {
-    fprintf(stderr, "opalterm: timed out waiting for server reply.\n");
-    close(sock);
-    return 1;
-  }
-
-  char reply[256];
-  ssize_t rlen = read(sock, reply, sizeof(reply) - 1);
+  snprintf(msg, sizeof(msg), "%s\n", cmd);
+  char reply[256] = {0};
+  int rc = client_send_and_wait(sock, msg, reply, sizeof(reply));
   close(sock);
-  if (rlen <= 0) {
-    fprintf(stderr, "opalterm: empty reply from server.\n");
-    return 1;
-  }
-  reply[rlen] = '\0';
 
-  if (strncmp(reply, "OK", 2) == 0)
+  if (rc == 0)
     return 0;
 
-  fprintf(stderr, "opalterm: %s", reply);
-  if (reply[rlen - 1] != '\n')
-    fprintf(stderr, "\n");
+  if (rc == -ETIMEDOUT)
+    fprintf(stderr, "opalterm: timed out waiting for server reply.\n");
+  else if (reply[0])
+    fprintf(stderr, "opalterm: %s%s", reply,
+            (reply[strlen(reply) - 1] == '\n') ? "" : "\n");
+  else
+    fprintf(stderr, "opalterm: failed to communicate with server.\n");
   return 1;
 }
 
@@ -225,6 +310,14 @@ static void client_destroy(IpcClient *c) {
 
   IpcServer *srv = c->srv;
   if (srv) {
+    if (srv->gui_lease_client == c) {
+      srv->gui_lease_client = NULL;
+      if (srv->on_gui_release && !srv->destroying) {
+        LOG_WARN("IPC: GUI lease client disconnected; releasing lease.\n");
+        srv->on_gui_release(srv->userdata);
+      }
+    }
+
     IpcClient **pp = &srv->clients;
     while (*pp) {
       if (*pp == c) {
@@ -266,6 +359,7 @@ static void client_timeout_cb(EloopTimer *timer, uint64_t exp, void *userdata) {
 }
 
 static void client_dispatch_cmd(IpcClient *c) {
+  IpcServer *srv = c->srv;
   while (c->len > 0 &&
          (c->buf[c->len - 1] == '\n' || c->buf[c->len - 1] == '\r')) {
     c->len--;
@@ -273,12 +367,60 @@ static void client_dispatch_cmd(IpcClient *c) {
   c->buf[c->len] = '\0';
 
   if (c->len == 0) {
-    client_reply_and_close(c, "ERR empty command\n");
+    if (srv->gui_lease_client == c) {
+      c->len = 0;
+      send_all_nosignal(c->fd, "ERR empty command\n", 18);
+    } else {
+      client_reply_and_close(c, "ERR empty command\n");
+    }
+    return;
+  }
+
+  if (srv->gui_lease_client == c) {
+    if (strcmp(c->buf, "--gui-release") == 0) {
+      srv->gui_lease_client = NULL;
+      if (srv->on_gui_release)
+        srv->on_gui_release(srv->userdata);
+      client_reply_and_close(c, "OK\n");
+      return;
+    }
+    c->len = 0;
+    c->buf[0] = '\0';
+    send_all_nosignal(c->fd, "ERR gui lease active\n", 21);
+    return;
+  }
+
+  if (strcmp(c->buf, "--gui-acquire") == 0) {
+    if (!srv->on_gui_acquire || !srv->on_gui_release) {
+      client_reply_and_close(c, "ERR gui handoff not supported\n");
+      return;
+    }
+    if (srv->gui_lease_client != NULL) {
+      client_reply_and_close(c, "ERR gui session already active\n");
+      return;
+    }
+    char err_buf[192] = "cannot acquire gui lease";
+    int rc = srv->on_gui_acquire(err_buf, sizeof(err_buf), srv->userdata);
+    if (rc < 0) {
+      char reply[256];
+      snprintf(reply, sizeof(reply), "ERR %s\n", err_buf);
+      client_reply_and_close(c, reply);
+      return;
+    }
+
+    if (c->timer) {
+      eloop_del_timer(srv->el, c->timer);
+      c->timer = NULL;
+    }
+    c->len = 0;
+    c->buf[0] = '\0';
+    srv->gui_lease_client = c;
+    send_all_nosignal(c->fd, "OK\n", 3);
     return;
   }
 
   char err_buf[192] = "command failed";
-  int rc = c->srv->on_cmd(c->buf, err_buf, sizeof(err_buf), c->srv->userdata);
+  int rc = srv->on_cmd(c->buf, err_buf, sizeof(err_buf), srv->userdata);
   if (rc == 0) {
     client_reply_and_close(c, "OK\n");
   } else {
@@ -313,7 +455,7 @@ static void client_io_cb(int fd, uint32_t events, void *userdata) {
       continue;
     }
     if (n == 0) {
-      if (c->len > 0)
+      if (c->len > 0 && c->srv->gui_lease_client != c)
         client_dispatch_cmd(c);
       else
         client_destroy(c);
@@ -447,8 +589,7 @@ IpcServer *ipc_server_create(Eloop *el, int runtime_dir_fd,
     return NULL;
   }
 
-  srv->accept_src =
-      eloop_add_fd(el, srv->listen_fd, EPOLLIN, accept_cb, srv);
+  srv->accept_src = eloop_add_fd(el, srv->listen_fd, EPOLLIN, accept_cb, srv);
   if (!srv->accept_src) {
     unlinkat(runtime_dir_fd, "ipc.sock", 0);
     close(srv->listen_fd);
@@ -460,10 +601,19 @@ IpcServer *ipc_server_create(Eloop *el, int runtime_dir_fd,
   return srv;
 }
 
+void ipc_server_set_gui_cbs(IpcServer *srv, ipc_gui_acquire_cb on_acquire,
+                            ipc_gui_release_cb on_release) {
+  if (!srv)
+    return;
+  srv->on_gui_acquire = on_acquire;
+  srv->on_gui_release = on_release;
+}
+
 void ipc_server_destroy(IpcServer *srv) {
   if (!srv)
     return;
 
+  srv->destroying = true;
   while (srv->clients)
     client_destroy(srv->clients);
 

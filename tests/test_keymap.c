@@ -1,0 +1,146 @@
+#include "input/keymap.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+static char g_vterm_out[256];
+static size_t g_vterm_out_len = 0;
+
+static void on_vterm_out(const char *s, size_t len, void *user) {
+  (void)user;
+  if (g_vterm_out_len + len < sizeof(g_vterm_out)) {
+    memcpy(g_vterm_out + g_vterm_out_len, s, len);
+    g_vterm_out_len += len;
+    g_vterm_out[g_vterm_out_len] = '\0';
+  }
+}
+
+static void test_action_matching(void) {
+  int vt = 0;
+  InputKeyEvent ev = {0};
+
+  /* Ctrl+Alt+F3 (with CapsLock also active -> stripped cleanly) */
+  ev = (InputKeyEvent){
+      .keysym = XKB_KEY_F3,
+      .mods = INPUT_MOD_CTRL | INPUT_MOD_ALT | INPUT_MOD_LOCK,
+  };
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_VT_SWITCH);
+  assert(vt == 3);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_XF86Switch_VT_7, .mods = 0};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_VT_SWITCH);
+  assert(vt == 7);
+
+  /* Mux shortcuts */
+  uint32_t cs = INPUT_MOD_CTRL | INPUT_MOD_SHIFT;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_T, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_NEW_TAB);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_W, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_CLOSE_PANE);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_bar, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SPLIT_V);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_S, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SPLIT_H);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Left, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_FOCUS_LEFT);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Down, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_FOCUS_DOWN);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Tab, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_NEXT_TAB);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_ISO_Left_Tab, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_PREV_TAB);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_plus, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_ZOOM_IN);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_minus, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_ZOOM_OUT);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_0, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_ZOOM_RESET);
+
+  /* Regular typing must not trigger actions */
+  ev = (InputKeyEvent){.keysym = XKB_KEY_c, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_NONE);
+}
+
+static void test_vterm_encoding(void) {
+  Eloop *el = eloop_create();
+  assert(el != NULL);
+
+  const char *const argv[] = {"/bin/sh", "-c", "stty raw -echo; sleep 1", NULL};
+  PtySpawnOpts opts = {
+      .uid = 0,
+      .gid = 0,
+      .user = NULL,
+      .home = NULL,
+      .shell = "/bin/sh",
+      .argv = argv,
+  };
+  /* Actually use current uid so no chown is attempted */
+  (void)opts;
+  VTerm *vt = vterm_new(24, 80);
+  assert(vt != NULL);
+  vterm_set_utf8(vt, 1);
+  vterm_screen_reset(vterm_obtain_screen(vt), 1);
+  vterm_output_set_callback(vt, on_vterm_out, NULL);
+
+  /* Shift+A -> 'A' */
+  g_vterm_out_len = 0;
+  InputKeyEvent ev = {.keysym = XKB_KEY_A, .codepoint = 'A', .mods = INPUT_MOD_SHIFT};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 1 && g_vterm_out[0] == 'A');
+
+  /* Alt+a -> ESC a */
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_a, .codepoint = 'a', .mods = INPUT_MOD_ALT};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 2 && memcmp(g_vterm_out, "\x1b" "a", 2) == 0);
+
+  /* UTF-8 e-acute */
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_eacute, .codepoint = 0x00e9, .mods = 0};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 2 && memcmp(g_vterm_out, "\xc3\xa9", 2) == 0);
+
+  /* Arrow Up & Ctrl+Up & Shift+Tab */
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Up, .mods = 0};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 3 && memcmp(g_vterm_out, "\x1b[A", 3) == 0);
+
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Up, .mods = INPUT_MOD_CTRL};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 6 && memcmp(g_vterm_out, "\x1b[1;5A", 6) == 0);
+
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_ISO_Left_Tab, .mods = INPUT_MOD_SHIFT};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 3 && memcmp(g_vterm_out, "\x1b[Z", 3) == 0);
+
+  /* Modifier-only keysym ignored */
+  g_vterm_out_len = 0;
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Shift_L, .mods = INPUT_MOD_SHIFT};
+  keymap_feed_vterm(vt, NULL, &ev);
+  assert(g_vterm_out_len == 0);
+
+  vterm_free(vt);
+  eloop_destroy(el);
+}
+
+int main(void) {
+  test_action_matching();
+  test_vterm_encoding();
+  printf("test_keymap: PASS\n");
+  return 0;
+}

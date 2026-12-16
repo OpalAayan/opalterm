@@ -29,6 +29,8 @@ void eloop_del_fd(Eloop *el, EloopSource *src);
 EloopTimer *eloop_add_timer(Eloop *el, uint64_t initial_ms,
                             uint64_t interval_ms, eloop_timer_cb cb,
                             void *userdata);
+int eloop_timer_update(EloopTimer *timer, uint64_t initial_ms,
+                       uint64_t interval_ms);
 void eloop_del_timer(Eloop *el, EloopTimer *timer);
 
 int eloop_add_signal(Eloop *el, int signo, eloop_sig_cb cb, void *userdata);

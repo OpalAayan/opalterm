@@ -6,7 +6,7 @@ CC       ?= gcc
 PREFIX   ?= /usr/local
 BINDIR   ?= $(PREFIX)/bin
 
-PKG_DEPS := freetype2 libdrm vterm
+PKG_DEPS := freetype2 libdrm vterm libseat libudev xkbcommon
 PKG_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(PKG_DEPS)))
 PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS))
 
@@ -26,7 +26,10 @@ CORE_SRCS := \
 	src/core/ring.c \
 	src/core/eloop.c \
 	src/sys/pty.c \
-	src/sys/vt.c \
+	src/sys/seat.c \
+	src/sys/udev_mon.c \
+	src/input/input.c \
+	src/input/keymap.c \
 	src/video/drm.c \
 	src/video/font.c \
 	src/video/render.c \
@@ -39,12 +42,14 @@ REL_OBJS  := $(patsubst src/%.c,build/obj/%.o,$(ALL_SRCS))
 ASAN_OBJS := $(patsubst src/%.c,build/asan/%.o,$(ALL_SRCS))
 DEPS      := $(REL_OBJS:.o=.d) $(ASAN_OBJS:.o=.d)
 
-# Unit/integration tests (headless — no DRM/FreeType/VT required)
+# Unit/integration tests (headless — no DRM/FreeType/seatd daemon required)
 TEST_LIB_SRCS := \
 	src/core/log.c \
 	src/core/ring.c \
 	src/core/eloop.c \
 	src/sys/pty.c \
+	src/input/input.c \
+	src/input/keymap.c \
 	src/mux/mux.c \
 	src/ipc/ipc.c
 TEST_LIB_OBJS := $(patsubst src/%.c,build/test/%.o,$(TEST_LIB_SRCS))
@@ -54,10 +59,13 @@ TEST_BINS := \
 	build/tests/test_eloop \
 	build/tests/test_pty \
 	build/tests/test_ipc \
-	build/tests/test_mux
+	build/tests/test_mux \
+	build/tests/test_keymap \
+	build/tests/test_input
 
-VTERM_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags vterm))
-VTERM_LIBS   := $(shell pkg-config --libs vterm)
+TEST_DEPS   := vterm xkbcommon
+TEST_CFLAGS := $(patsubst -I%,-isystem %,$(shell pkg-config --cflags $(TEST_DEPS)))
+TEST_LIBS   := $(shell pkg-config --libs $(TEST_DEPS))
 
 # ── Targets ──────────────────────────────────────────────────────
 
@@ -83,12 +91,12 @@ build/asan/%.o: src/%.c
 
 build/test/%.o: src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) -D_GNU_SOURCE -Isrc $(VTERM_CFLAGS) $(ASAN_CFLAGS) -c -o $@ $<
+	$(CC) -D_GNU_SOURCE -Isrc $(TEST_CFLAGS) $(ASAN_CFLAGS) -c -o $@ $<
 
 build/tests/test_%: tests/test_%.c $(TEST_LIB_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) -D_GNU_SOURCE -Isrc $(VTERM_CFLAGS) $(ASAN_CFLAGS) $(ASAN_LDFLAGS) \
-		-o $@ $< $(TEST_LIB_OBJS) $(VTERM_LIBS)
+	$(CC) -D_GNU_SOURCE -Isrc $(TEST_CFLAGS) $(ASAN_CFLAGS) $(ASAN_LDFLAGS) \
+		-o $@ $< $(TEST_LIB_OBJS) $(TEST_LIBS)
 
 test: $(TEST_BINS)
 	@set -e; \

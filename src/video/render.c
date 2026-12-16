@@ -96,7 +96,7 @@ static uint32_t vterm_color_to_rgb(VTermScreen *vts, VTermColor *c,
 
 static void render_cell_bg(const DrmState *drm, const FontState *font,
                            const AppConfig *cfg, VTermScreen *vts, int row,
-                           int col, int is_cursor, int px_offset) {
+                           int col, int is_cursor, int px_x, int px_y) {
   int cw = font->cell_w;
   int ch = font->cell_h;
   VTermScreenCell cell;
@@ -106,8 +106,8 @@ static void render_cell_bg(const DrmState *drm, const FontState *font,
   if (cell.width == 0)
     return;
 
-  int px = px_offset + col * cw;
-  int py = row * ch;
+  int px = px_x + col * cw;
+  int py = px_y + row * ch;
   uint32_t bg = vterm_color_to_rgb(vts, &cell.bg, cfg->default_bg);
   uint32_t fg = vterm_color_to_rgb(vts, &cell.fg, cfg->default_fg);
   if (cell.attrs.reverse) {
@@ -124,7 +124,7 @@ static void render_cell_bg(const DrmState *drm, const FontState *font,
 
 static void render_cell_fg(const DrmState *drm, FontState *font,
                            const AppConfig *cfg, VTermScreen *vts, int row,
-                           int col, int is_cursor, int px_offset) {
+                           int col, int is_cursor, int px_x, int px_y) {
   int cw = font->cell_w;
   int ch = font->cell_h;
   int asc = font->ascender;
@@ -135,8 +135,8 @@ static void render_cell_fg(const DrmState *drm, FontState *font,
   if (cell.width == 0 || cell.chars[0] == 0 || cell.chars[0] == ' ')
     return;
 
-  int px = px_offset + col * cw;
-  int py = row * ch;
+  int px = px_x + col * cw;
+  int py = px_y + row * ch;
   uint32_t bg = vterm_color_to_rgb(vts, &cell.bg, cfg->default_bg);
   uint32_t fg = vterm_color_to_rgb(vts, &cell.fg, cfg->default_fg);
   if (cell.attrs.reverse) {
@@ -222,14 +222,15 @@ void render_screen(DrmState *drm, FontState *font, const Mux *mux,
               (int)drm->width, bar_y, cfg->default_bg);
   }
 
-  int rows = tab->term_rows;
   for (int p = 0; p < tab->num_panes; p++) {
     const Pane *pane = tab->panes[p];
     if (!pane || !pane->vt)
       continue;
 
+    int rows = pane->term_rows;
     int cols = pane->term_cols;
-    int px_off = pane->start_col_px;
+    int px_x = pane->start_col_px;
+    int px_y = pane->start_row_px;
     VTermPos cursor_pos = {0, 0};
     VTermState *vtstate = vterm_obtain_state(pane->vt);
     vterm_state_get_cursorpos(vtstate, &cursor_pos);
@@ -240,7 +241,8 @@ void render_screen(DrmState *drm, FontState *font, const Mux *mux,
       for (int c = 0; c < cols; c++) {
         int is_cur =
             (is_active_pane && r == cursor_pos.row && c == cursor_pos.col);
-        render_cell_bg(drm, font, cfg, pane->vtscreen, r, c, is_cur, px_off);
+        render_cell_bg(drm, font, cfg, pane->vtscreen, r, c, is_cur, px_x,
+                       px_y);
       }
     }
 
@@ -248,18 +250,28 @@ void render_screen(DrmState *drm, FontState *font, const Mux *mux,
       for (int c = 0; c < cols; c++) {
         int is_cur =
             (is_active_pane && r == cursor_pos.row && c == cursor_pos.col);
-        render_cell_fg(drm, font, cfg, pane->vtscreen, r, c, is_cur, px_off);
+        render_cell_fg(drm, font, cfg, pane->vtscreen, r, c, is_cur, px_x,
+                       px_y);
       }
     }
   }
 
   if (tab->num_panes == 2 && tab->panes[1]) {
-    int border_x = tab->panes[1]->start_col_px;
-    if (border_x > 0)
-      border_x -= 1;
-    int border_h = rows * ch;
-    fill_rect(drm->back_buffer, drm->stride, drm->width, drm->height, border_x,
-              0, 1, border_h, cfg->tabbar_fg);
+    if (tab->split_dir == SPLIT_VERTICAL) {
+      int border_x = tab->panes[1]->start_col_px;
+      if (border_x > 0)
+        border_x -= 1;
+      int border_h = tab->term_rows * ch;
+      fill_rect(drm->back_buffer, drm->stride, drm->width, drm->height,
+                border_x, 0, 1, border_h, cfg->tabbar_fg);
+    } else if (tab->split_dir == SPLIT_HORIZONTAL) {
+      int border_y = tab->panes[1]->start_row_px;
+      if (border_y > 0)
+        border_y -= 1;
+      int border_w = tab->panes[0]->term_cols * font->cell_w;
+      fill_rect(drm->back_buffer, drm->stride, drm->width, drm->height, 0,
+                border_y, border_w, 1, cfg->tabbar_fg);
+    }
   }
 
   render_tab_bar(drm, font, mux, cfg);

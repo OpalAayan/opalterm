@@ -221,7 +221,7 @@ void log_close(void) {
   g_logfile = NULL;
 }
 
-void log_msg(const char *level, const char *fmt, ...) {
+void log_vmsg(const char *level, const char *fmt, va_list ap) {
   if (!g_logfile)
     return;
 
@@ -234,9 +234,15 @@ void log_msg(const char *level, const char *fmt, ...) {
     snprintf(tb, sizeof(tb), "00:00:00");
 
   fprintf(g_logfile, "[%s][%s] ", tb, level);
+  vfprintf(g_logfile, fmt, ap);
+  fflush(g_logfile);
+}
+
+void log_msg(const char *level, const char *fmt, ...) {
+  if (!g_logfile)
+    return;
   va_list ap;
   va_start(ap, fmt);
-  vfprintf(g_logfile, fmt, ap);
+  log_vmsg(level, fmt, ap);
   va_end(ap);
-  fflush(g_logfile);
 }

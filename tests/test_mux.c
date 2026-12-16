@@ -177,6 +177,35 @@ int main(void) {
   pump_until(el, screen_has_needle, &spred, 2000);
   assert(screen_has_needle(&spred));
 
+  /* Regression 5: Horizontal split, Up/Down focus, mux_resize, close pane re-expands */
+  assert(mux_split_h(ctx.mux) == 0);
+  tab = mux_active_tab(ctx.mux);
+  assert(tab && tab->num_panes == 2 && tab->split_dir == SPLIT_HORIZONTAL);
+  assert(tab->active_pane == 1);
+  assert(tab->panes[0]->term_rows == 12);
+  assert(tab->panes[1]->term_rows == 12);
+  assert(tab->panes[1]->start_row_px == 12 * 20);
+
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_UP) == 0);
+  assert(tab->active_pane == 0);
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_DOWN) == 0);
+  assert(tab->active_pane == 1);
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_LEFT) < 0);
+
+  /* Resize (simulating font zoom from 10x20 to 8x16 on 800x500 -> 100x30) */
+  assert(mux_resize(ctx.mux, 800, 500, 8, 16) == 0);
+  assert(tab->term_rows == 30);
+  assert(tab->panes[0]->term_rows == 15);
+  assert(tab->panes[1]->term_rows == 15);
+  assert(tab->panes[0]->term_cols == 100);
+  assert(tab->panes[1]->start_row_px == 15 * 16);
+
+  /* Close bottom pane -> top pane expands back to full 30 rows */
+  assert(mux_close_active_pane(ctx.mux) == 0);
+  assert(tab->num_panes == 1 && tab->split_dir == SPLIT_NONE);
+  assert(tab->panes[0]->term_rows == 30);
+  assert(tab->panes[0]->start_row_px == 0);
+
   /* Close final tab */
   assert(mux_close_active_pane(ctx.mux) == 0);
   assert(ctx.empty_called);

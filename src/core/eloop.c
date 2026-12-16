@@ -304,6 +304,27 @@ EloopTimer *eloop_add_timer(Eloop *el, uint64_t initial_ms,
   return t;
 }
 
+int eloop_timer_update(EloopTimer *timer, uint64_t initial_ms,
+                       uint64_t interval_ms) {
+  if (!timer || timer->fd < 0)
+    return -EINVAL;
+
+  struct itimerspec its;
+  memset(&its, 0, sizeof(its));
+  ms_to_timespec(initial_ms, &its.it_value);
+  ms_to_timespec(interval_ms, &its.it_interval);
+
+  if (timerfd_settime(timer->fd, 0, &its, NULL) < 0)
+    return -errno;
+
+  if (initial_ms == 0) {
+    uint64_t exp = 0;
+    while (read(timer->fd, &exp, sizeof(exp)) > 0) {
+    }
+  }
+  return 0;
+}
+
 void eloop_del_timer(Eloop *el, EloopTimer *timer) {
   if (!el || !timer)
     return;
