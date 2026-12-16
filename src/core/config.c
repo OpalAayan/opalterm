@@ -1,0 +1,313 @@
+#define _POSIX_C_SOURCE 200809L
+#include "core/config.h"
+
+#include "core/log.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CONFIG_MAX_BYTES 65536U
+
+static char *trim_ws(char *s) {
+  while (*s && isspace((unsigned char)*s))
+    s++;
+  size_t n = strlen(s);
+  while (n > 0 && isspace((unsigned char)s[n - 1U]))
+    s[--n] = '\0';
+  return s;
+}
+
+static void strip_quotes(char *s) {
+  size_t n = strlen(s);
+  if (n >= 2U && ((s[0] == '"' && s[n - 1U] == '"') ||
+                   (s[0] == '\'' && s[n - 1U] == '\''))) {
+    memmove(s, s + 1, n - 2U);
+    s[n - 2U] = '\0';
+  }
+}
+
+static void strip_inline_comment(char *s) {
+  bool in_dq = false;
+  bool in_sq = false;
+  for (size_t i = 0; s[i] != '\0'; i++) {
+    if (s[i] == '"' && !in_sq) {
+      in_dq = !in_dq;
+    } else if (s[i] == '\'' && !in_dq) {
+      in_sq = !in_sq;
+    } else if (!in_dq && !in_sq) {
+      if (s[i] == ';') {
+        s[i] = '\0';
+        break;
+      }
+      if (s[i] == '#' && (i == 0 || isspace((unsigned char)s[i - 1U]))) {
+        s[i] = '\0';
+        break;
+      }
+    }
+  }
+}
+
+static void strip_val_comment(char *val) {
+  bool in_dq = false;
+  bool in_sq = false;
+  for (size_t i = 0; val[i] != '\0'; i++) {
+    if (val[i] == '"' && !in_sq) {
+      in_dq = !in_dq;
+    } else if (val[i] == '\'' && !in_dq) {
+      in_sq = !in_sq;
+    } else if (!in_dq && !in_sq) {
+      if (val[i] == ';' ||
+          (val[i] == '#' && i > 0 && isspace((unsigned char)val[i - 1U]))) {
+        val[i] = '\0';
+        break;
+      }
+    }
+  }
+}
+
+static bool parse_hex_color(const char *val, uint32_t *out) {
+  const char *p = val;
+  if (p[0] == '#') {
+    p++;
+    if (strlen(p) != 6U)
+      return false;
+  } else if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+    p += 2;
+    size_t len = strlen(p);
+    if (len != 6U && len != 8U)
+      return false;
+  } else {
+    return false;
+  }
+
+  for (size_t i = 0; p[i] != '\0'; i++) {
+    if (!isxdigit((unsigned char)p[i]))
+      return false;
+  }
+
+  errno = 0;
+  char *end = NULL;
+  unsigned long parsed = strtoul(p, &end, 16);
+  if (errno != 0 || !end || *end != '\0')
+    return false;
+  *out = (uint32_t)(parsed & 0x00FFFFFFUL);
+  return true;
+}
+
+static bool parse_uint_range(const char *val, unsigned long min_v,
+                             unsigned long max_v, unsigned long *out) {
+  if (!val || !isdigit((unsigned char)val[0]))
+    return false;
+  errno = 0;
+  char *end = NULL;
+  unsigned long v = strtoul(val, &end, 10);
+  if (errno != 0 || !end || *end != '\0')
+    return false;
+  if (v < min_v)
+    v = min_v;
+  if (v > max_v)
+    v = max_v;
+  *out = v;
+  return true;
+}
+
+static void apply_kv(AppConfig *cfg, const char *section, const char *key,
+                     char *val, int line_no) {
+  bool sec_empty = (section[0] == '\0');
+  bool sec_font = (strcmp(section, "font") == 0);
+  bool sec_term = (strcmp(section, "terminal") == 0);
+  bool sec_colors = (strcmp(section, "colors") == 0);
+
+  if ((sec_font && strcmp(key, "family") == 0) ||
+      ((sec_font || sec_empty) && strcmp(key, "font_family") == 0)) {
+    strip_quotes(val);
+    if (val[0]) {
+      snprintf(cfg->font_family_buf, sizeof(cfg->font_family_buf), "%s", val);
+      cfg->font_family = cfg->font_family_buf;
+    }
+    return;
+  }
+
+  if ((sec_font && strcmp(key, "size") == 0) ||
+      ((sec_font || sec_empty) && strcmp(key, "font_size") == 0)) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 8UL, 72UL, &v))
+      cfg->font_size = (int)v;
+    else
+      LOG_WARN("config line %d: invalid font size '%s'\n", line_no, val);
+    return;
+  }
+
+  if ((sec_term || sec_empty) &&
+      (strcmp(key, "scrollback_lines") == 0 || strcmp(key, "scrollback") == 0)) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 100UL, 100000UL, &v))
+      cfg->scrollback_lines = (size_t)v;
+    else
+      LOG_WARN("config line %d: invalid scrollback '%s'\n", line_no, val);
+    return;
+  }
+
+  if ((sec_term || sec_empty) &&
+      (strcmp(key, "dpms_timeout") == 0 ||
+       strcmp(key, "dpms_timeout_sec") == 0)) {
+    unsigned long v = 0;
+    if (parse_uint_range(val, 0UL, 86400UL, &v))
+      cfg->dpms_timeout_sec = (unsigned int)v;
+    else
+      LOG_WARN("config line %d: invalid dpms_timeout '%s'\n", line_no, val);
+    return;
+  }
+
+  if (sec_colors || sec_empty) {
+    uint32_t *target = NULL;
+    if (strcmp(key, "background") == 0 || strcmp(key, "default_bg") == 0)
+      target = &cfg->default_bg;
+    else if (strcmp(key, "foreground") == 0 || strcmp(key, "default_fg") == 0)
+      target = &cfg->default_fg;
+    else if (strcmp(key, "cursor_bg") == 0)
+      target = &cfg->cursor_bg;
+    else if (strcmp(key, "cursor_fg") == 0)
+      target = &cfg->cursor_fg;
+    else if (strcmp(key, "selection_bg") == 0)
+      target = &cfg->selection_bg;
+    else if (strcmp(key, "selection_fg") == 0)
+      target = &cfg->selection_fg;
+    else if (strcmp(key, "tabbar_bg") == 0)
+      target = &cfg->tabbar_bg;
+    else if (strcmp(key, "tabbar_fg") == 0)
+      target = &cfg->tabbar_fg;
+    else if (strcmp(key, "tabbar_active") == 0)
+      target = &cfg->tabbar_active;
+
+    if (target) {
+      strip_quotes(val);
+      uint32_t col = 0;
+      if (parse_hex_color(val, &col))
+        *target = col;
+      else
+        LOG_WARN("config line %d: invalid color '%s' for %s\n", line_no, val,
+                 key);
+      return;
+    }
+  }
+
+  LOG_WARN("config line %d: unknown setting [%s] %s\n", line_no, section, key);
+}
+
+int config_load_file(AppConfig *cfg, const char *path) {
+  if (!cfg || !path || !path[0])
+    return -EINVAL;
+
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0)
+    return -errno;
+
+  struct stat st;
+  if (fstat(fd, &st) < 0) {
+    int err = -errno;
+    close(fd);
+    return err;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    close(fd);
+    return -EINVAL;
+  }
+  if (st.st_size < 0 || (uint64_t)st.st_size > CONFIG_MAX_BYTES) {
+    close(fd);
+    return -EFBIG;
+  }
+
+  FILE *fp = fdopen(fd, "r");
+  if (!fp) {
+    int err = -errno;
+    close(fd);
+    return err;
+  }
+
+  char section[64] = "";
+  char line[512];
+  int line_no = 0;
+
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    line_no++;
+    char *p = trim_ws(line);
+    if (*p == '\0' || *p == '#' || *p == ';')
+      continue;
+
+    if (p[0] == '[') {
+      strip_inline_comment(p);
+      p = trim_ws(p);
+      char *end = strchr(p + 1, ']');
+      if (!end || trim_ws(end + 1)[0] != '\0') {
+        LOG_WARN("config line %d: malformed section header\n", line_no);
+        continue;
+      }
+      *end = '\0';
+      char *sec = trim_ws(p + 1);
+      for (size_t i = 0; sec[i]; i++)
+        sec[i] = (char)tolower((unsigned char)sec[i]);
+      snprintf(section, sizeof(section), "%s", sec);
+      continue;
+    }
+
+    char *eq = strchr(p, '=');
+    if (!eq) {
+      LOG_WARN("config line %d: expected key = value\n", line_no);
+      continue;
+    }
+
+    *eq = '\0';
+    char *key = trim_ws(p);
+    char *val = trim_ws(eq + 1);
+    strip_val_comment(val);
+    val = trim_ws(val);
+    for (size_t i = 0; key[i]; i++)
+      key[i] = (char)tolower((unsigned char)key[i]);
+
+    apply_kv(cfg, section, key, val, line_no);
+  }
+
+  fclose(fp);
+  LOG_INFO("Loaded config: %s\n", path);
+  return 0;
+}
+
+int config_load_default(AppConfig *cfg, const char *home_dir, uid_t target_uid) {
+  if (!cfg)
+    return -EINVAL;
+
+  char path[512];
+
+  if (getuid() == target_uid) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] == '/') {
+      int n = snprintf(path, sizeof(path), "%s/opalterm/config", xdg);
+      if (n > 0 && (size_t)n < sizeof(path) &&
+          config_load_file(cfg, path) == 0) {
+        return 0;
+      }
+    }
+  }
+
+  if (home_dir && home_dir[0] == '/') {
+    int n = snprintf(path, sizeof(path), "%s/.config/opalterm/config", home_dir);
+    if (n > 0 && (size_t)n < sizeof(path) &&
+        config_load_file(cfg, path) == 0) {
+      return 0;
+    }
+  }
+
+  if (config_load_file(cfg, "/etc/opalterm/config") == 0)
+    return 0;
+
+  return 0;
+}

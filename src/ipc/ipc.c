@@ -75,6 +75,22 @@ static const char *ipc_normalize_cmd(const char *arg) {
     return "--zoom-out";
   if (strcmp(arg, "--zoom-reset") == 0)
     return "--zoom-reset";
+  if (strcmp(arg, "--resize-left") == 0)
+    return "--resize-left";
+  if (strcmp(arg, "--resize-right") == 0)
+    return "--resize-right";
+  if (strcmp(arg, "--resize-up") == 0)
+    return "--resize-up";
+  if (strcmp(arg, "--resize-down") == 0)
+    return "--resize-down";
+  if (strcmp(arg, "--scroll-up") == 0)
+    return "--scroll-up";
+  if (strcmp(arg, "--scroll-down") == 0)
+    return "--scroll-down";
+  if (strcmp(arg, "--copy-mode") == 0)
+    return "--copy-mode";
+  if (strcmp(arg, "--paste") == 0)
+    return "--paste";
   return NULL;
 }
 
@@ -127,6 +143,14 @@ static void print_help(void) {
           "  --zoom-in                    Increase font size\n"
           "  --zoom-out                   Decrease font size\n"
           "  --zoom-reset                 Reset font size\n"
+          "  --resize-left                Resize split divider left\n"
+          "  --resize-right               Resize split divider right\n"
+          "  --resize-up                  Resize split divider up\n"
+          "  --resize-down                Resize split divider down\n"
+          "  --scroll-up                  Scroll active pane up\n"
+          "  --scroll-down                Scroll active pane down\n"
+          "  --copy-mode                  Toggle copy mode\n"
+          "  --paste                      Paste clipboard into active pane\n"
           "  --run-gui,  -g <cmd...>      Launch compositor cleanly\n"
           "  --help,     -h               Show this help message\n"
           "\n"

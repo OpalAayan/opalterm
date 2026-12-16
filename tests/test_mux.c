@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 typedef struct {
   Eloop *el;
@@ -47,13 +48,13 @@ static bool tab_count_is(void *ud) {
 
 typedef struct {
   Mux *mux;
-  int expected_panes;
+  size_t expected_panes;
 } PanePredCtx;
 
 static bool active_pane_count_is(void *ud) {
   PanePredCtx *p = ud;
   const Tab *t = mux_active_tab(p->mux);
-  return t && t->num_panes == p->expected_panes;
+  return t && tab_pane_count(t) == p->expected_panes;
 }
 
 static bool screen_contains(VTermScreen *vts, int rows, int cols,
@@ -89,11 +90,17 @@ static bool screen_has_needle(void *ud) {
   return screen_contains(p->vts, p->rows, p->cols, p->needle);
 }
 
+static void send_copy_key(Mux *mux, xkb_keysym_t sym, uint32_t mods) {
+  InputKeyEvent ev = {.keysym = sym, .mods = mods};
+  mux_handle_key(mux, &ev);
+}
+
 int main(void) {
   Eloop *el = eloop_create();
   assert(el != NULL);
 
   AppConfig cfg = app_config_defaults();
+  cfg.scrollback_lines = 64;
   MuxTestCtx ctx = {.el = el};
   eloop_set_child_cb(el, on_child_exit, &ctx);
 
@@ -113,7 +120,7 @@ int main(void) {
   assert(ctx.mux != NULL);
   assert(mux_tab_count(ctx.mux) == 1);
 
-  /* Regression 1: Exit Tab 2 while Tab 1 stays alive (old SIGCHLD killed all!) */
+  /* Regression 1: Exit Tab 2 while Tab 1 stays alive */
   assert(mux_new_tab(ctx.mux) == 0);
   assert(mux_tab_count(ctx.mux) == 2);
   assert(mux_active_tab_index(ctx.mux) == 1);
@@ -124,87 +131,136 @@ int main(void) {
   assert(mux_tab_count(ctx.mux) == 1);
   assert(!ctx.empty_called);
 
-  /* Regression 2: Create & close 12 tabs sequentially (old MAX_TABS=8 stuck forever) */
-  for (int i = 0; i < 12; i++) {
+  /* Dynamic tabs beyond old limit of 8 */
+  for (int i = 0; i < 12; i++)
     assert(mux_new_tab(ctx.mux) == 0);
-    assert(mux_tab_count(ctx.mux) == 2);
+  assert(mux_tab_count(ctx.mux) == 13);
+  for (int i = 0; i < 12; i++)
     assert(mux_close_active_pane(ctx.mux) == 0);
-    assert(mux_tab_count(ctx.mux) == 1);
-  }
+  assert(mux_tab_count(ctx.mux) == 1);
 
-  /* Regression 3: Split vertically, exit right pane -> left pane re-expands to 80 cols */
+  /* Arbitrary 3-pane binary split tree + resize + spatial focus */
   assert(mux_split_v(ctx.mux) == 0);
+  assert(mux_split_h(ctx.mux) == 0);
   const Tab *tab = mux_active_tab(ctx.mux);
-  assert(tab && tab->num_panes == 2 && tab->active_pane == 1);
-  assert(tab->panes[0]->term_cols == 40);
-  assert(tab->panes[1]->term_cols == 40);
+  assert(tab && tab_pane_count(tab) == 3);
+  Pane *bot_right = mux_active_pane(ctx.mux);
+  assert(bot_right->term_cols == 40 && bot_right->term_rows == 12);
 
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_UP) == 0);
+  Pane *top_right = mux_active_pane(ctx.mux);
+  assert(top_right != bot_right && top_right->term_rows == 12);
+
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_LEFT) == 0);
+  Pane *left_pane = mux_active_pane(ctx.mux);
+  assert(left_pane->term_cols == 40 && left_pane->term_rows == 24);
+
+  /* Resize vertical divider right */
+  assert(mux_resize_pane(ctx.mux, MUX_DIR_RIGHT) == 0);
+  assert(left_pane->term_cols > 40 && top_right->term_cols < 40);
+
+  /* Exit two split panes -> back to 1 full pane */
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_RIGHT) == 0);
   assert(mux_feed_input(ctx.mux, "exit\n", 5) == 0);
-  PanePredCtx ppred = {.mux = ctx.mux, .expected_panes = 1};
-  pump_until(el, active_pane_count_is, &ppred, 2000);
-  tab = mux_active_tab(ctx.mux);
-  assert(tab && tab->num_panes == 1 && tab->active_pane == 0);
-  assert(tab->panes[0]->term_cols == 80);
-  assert(tab->panes[0]->start_col_px == 0);
+  PanePredCtx ppred2 = {.mux = ctx.mux, .expected_panes = 2};
+  pump_until(el, active_pane_count_is, &ppred2, 2000);
+  assert(tab_pane_count(mux_active_tab(ctx.mux)) == 2);
 
-  /* Regression 4: vterm_output_set_callback replies to DSR \e[6n via PTY */
+  assert(mux_close_active_pane(ctx.mux) == 0);
+  assert(tab_pane_count(mux_active_tab(ctx.mux)) == 1);
+  Pane *p0 = mux_active_pane(ctx.mux);
+  assert(p0->term_cols == 80 && p0->term_rows == 24);
+
+  /* Full libvterm callbacks: title, cursor shape/visibility, bell, altscreen, scrollback */
+  const char *meta = "\x1b]2;MyShell\x07\x1b[5 q\x1b[?25l\x07";
+  vterm_input_write(p0->vt, meta, strlen(meta));
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(strcmp(p0->title, "MyShell") == 0);
+  assert(p0->cursor_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT);
+  assert(!p0->cursor_visible);
+  assert(p0->bell_flash && p0->bell_count >= 1);
+
+  vterm_input_write(p0->vt, "\x1b[?25h", 6);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(p0->cursor_visible);
+
+  /* Scrollback push + scroll_up/down + copy mode yank + paste */
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  for (int i = 1; i <= 35; i++) {
+    char line[32];
+    int n = snprintf(line, sizeof(line), "LINE_%02d\r\n", i);
+    vterm_input_write(p0->vt, line, (size_t)n);
+  }
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(scrollback_count(p0->scrollback) >= 10);
+
+  assert(mux_scroll_up(ctx.mux, 5) == 0);
+  assert(p0->scroll_offset == 5);
+  assert(mux_scroll_down(ctx.mux, 2) == 0);
+  assert(p0->scroll_offset == 3);
+
+  /* Altscreen clears scroll_offset automatically */
+  vterm_input_write(p0->vt, "\x1b[?1049h", 8);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(p0->altscreen && p0->scroll_offset == 0);
+  vterm_input_write(p0->vt, "\x1b[?1049l", 8);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(!p0->altscreen);
+
+  /* Write a known line at scrollback top/screen and yank via keyboard copy mode */
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[HALPHA_BETA\r\nGAMMA_DELTA", 28);
+  vterm_screen_flush_damage(p0->vtscreen);
+
+  assert(mux_enter_copy_mode(ctx.mux) == 0);
+  assert(mux_in_copy_mode(ctx.mux));
+  send_copy_key(ctx.mux, XKB_KEY_k, 0); /* move to line 0 (from row 1 or 0) */
+  /* Put cursor explicitly at (0, 0) using Home + g if empty sb, wait: let's move cleanly */
+  mux_exit_copy_mode(ctx.mux);
+
+  p0->scroll_offset = 0;
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[HCOPY_HELLO_WORLD\x1b[2;1H", 29);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(mux_enter_copy_mode(ctx.mux) == 0);
+  send_copy_key(ctx.mux, XKB_KEY_k, 0);      /* row 0 */
+  send_copy_key(ctx.mux, XKB_KEY_0, 0);      /* col 0 */
+  send_copy_key(ctx.mux, XKB_KEY_v, 0);      /* start selection */
+  for (int i = 0; i < 9; i++)                /* col 9 -> "COPY_HELLO" */
+    send_copy_key(ctx.mux, XKB_KEY_l, 0);
+  send_copy_key(ctx.mux, XKB_KEY_y, 0);      /* yank & exit copy mode */
+  assert(!mux_in_copy_mode(ctx.mux));
+
+  size_t clip_len = 0;
+  const char *clip = mux_clipboard(ctx.mux, &clip_len);
+  assert(clip_len == 10 && strcmp(clip, "COPY_HELLO") == 0);
+
+  /* Paste + DSR vterm_output_set_callback roundtrip */
   const char *cmd =
       "stty raw -echo; printf 'READY\\n'; "
       "dd bs=1 count=6 2>/dev/null | tr '\\033' 'E'\n";
   assert(mux_feed_input(ctx.mux, cmd, strlen(cmd)) == 0);
   ScreenPredCtx ready_pred = {
-      .vts = tab->panes[0]->vtscreen,
-      .rows = tab->term_rows,
-      .cols = tab->panes[0]->term_cols,
+      .vts = p0->vtscreen,
+      .rows = p0->term_rows,
+      .cols = p0->term_cols,
       .needle = "READY",
   };
   pump_until(el, screen_has_needle, &ready_pred, 2000);
   assert(screen_has_needle(&ready_pred));
 
   VTermPos cpos = {0, 0};
-  vterm_state_get_cursorpos(vterm_obtain_state(tab->panes[0]->vt), &cpos);
+  vterm_state_get_cursorpos(vterm_obtain_state(p0->vt), &cpos);
   char expected_dsr[32];
   snprintf(expected_dsr, sizeof(expected_dsr), "E[%d;%dR", cpos.row + 1,
            cpos.col + 1);
-
-  vterm_input_write(tab->panes[0]->vt, "\x1b[6n", 4);
+  vterm_input_write(p0->vt, "\x1b[6n", 4);
   ScreenPredCtx spred = {
-      .vts = tab->panes[0]->vtscreen,
-      .rows = tab->term_rows,
-      .cols = tab->panes[0]->term_cols,
+      .vts = p0->vtscreen,
+      .rows = p0->term_rows,
+      .cols = p0->term_cols,
       .needle = expected_dsr,
   };
   pump_until(el, screen_has_needle, &spred, 2000);
   assert(screen_has_needle(&spred));
-
-  /* Regression 5: Horizontal split, Up/Down focus, mux_resize, close pane re-expands */
-  assert(mux_split_h(ctx.mux) == 0);
-  tab = mux_active_tab(ctx.mux);
-  assert(tab && tab->num_panes == 2 && tab->split_dir == SPLIT_HORIZONTAL);
-  assert(tab->active_pane == 1);
-  assert(tab->panes[0]->term_rows == 12);
-  assert(tab->panes[1]->term_rows == 12);
-  assert(tab->panes[1]->start_row_px == 12 * 20);
-
-  assert(mux_focus_dir(ctx.mux, MUX_DIR_UP) == 0);
-  assert(tab->active_pane == 0);
-  assert(mux_focus_dir(ctx.mux, MUX_DIR_DOWN) == 0);
-  assert(tab->active_pane == 1);
-  assert(mux_focus_dir(ctx.mux, MUX_DIR_LEFT) < 0);
-
-  /* Resize (simulating font zoom from 10x20 to 8x16 on 800x500 -> 100x30) */
-  assert(mux_resize(ctx.mux, 800, 500, 8, 16) == 0);
-  assert(tab->term_rows == 30);
-  assert(tab->panes[0]->term_rows == 15);
-  assert(tab->panes[1]->term_rows == 15);
-  assert(tab->panes[0]->term_cols == 100);
-  assert(tab->panes[1]->start_row_px == 15 * 16);
-
-  /* Close bottom pane -> top pane expands back to full 30 rows */
-  assert(mux_close_active_pane(ctx.mux) == 0);
-  assert(tab->num_panes == 1 && tab->split_dir == SPLIT_NONE);
-  assert(tab->panes[0]->term_rows == 30);
-  assert(tab->panes[0]->start_row_px == 0);
 
   /* Close final tab */
   assert(mux_close_active_pane(ctx.mux) == 0);

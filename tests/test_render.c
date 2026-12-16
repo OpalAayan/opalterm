@@ -1,0 +1,146 @@
+#include "app.h"
+#include "core/eloop.h"
+#include "mux/mux.h"
+#include "video/font.h"
+#include "video/render.h"
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <vterm.h>
+
+static void on_mux_empty(void *ud) { (void)ud; }
+
+int main(void) {
+  /* Verify divisionless SWAR blend + dim helper accuracy. */
+  assert(render_blend_xrgb(0x00ABCDEFU, 0x00123456U, 0) == 0x00123456U);
+  assert(render_blend_xrgb(0x00ABCDEFU, 0x00123456U, 255) == 0x00ABCDEFU);
+  uint32_t mid = render_blend_xrgb(0x00FFFFFFU, 0x00000000U, 128);
+  assert((mid & 0xFFU) >= 127U && (mid & 0xFFU) <= 129U);
+  uint32_t dimmed = render_dim_xrgb(0x00FFFFFFU, 0x00000000U);
+  assert((dimmed & 0xFFU) == 155U);
+
+  FontState fs;
+  assert(font_init(&fs, "monospace", 16) == 0);
+
+  uint32_t fb_w = 640;
+  uint32_t fb_h = 360;
+  uint32_t stride_px = fb_w + 16;
+  size_t buf_pixels = (size_t)stride_px * (size_t)fb_h;
+  uint32_t *buf[2];
+  buf[0] = calloc(buf_pixels, sizeof(uint32_t));
+  buf[1] = calloc(buf_pixels, sizeof(uint32_t));
+  assert(buf[0] && buf[1]);
+
+  Eloop *el = eloop_create();
+  assert(el != NULL);
+
+  AppConfig cfg = app_config_defaults();
+  cfg.font_size = 16;
+  const char *argv[] = {"/bin/sh", "-c", "sleep 2", NULL};
+  PtySpawnOpts opts = {
+      .uid = getuid(),
+      .gid = getgid(),
+      .user = "test",
+      .home = "/tmp",
+      .shell = "/bin/sh",
+      .argv = argv,
+  };
+
+  Mux *mux = mux_create(el, &cfg, fb_w, fb_h, fs.cell_w, fs.cell_h, &opts,
+                        on_mux_empty, NULL);
+  assert(mux != NULL);
+
+  Renderer *r = render_create(fb_w, fb_h, &fs);
+  assert(r != NULL);
+
+  Pane *pane = mux_active_pane(mux);
+  assert(pane != NULL);
+
+  /* Render styled text (bold, italic, curly underline, strike, bar cursor). */
+  const char *styled = "\x1b[2J\x1b[H\x1b[1;3;4:3;9mHello\x1b[0m\x1b[5 q";
+  vterm_input_write(pane->vt, styled, strlen(styled));
+  vterm_screen_flush_damage(pane->vtscreen);
+
+  RenderRect dmg[64];
+  size_t n_dmg = 0;
+
+  /* Pass 1 into buf[0]: full redraw + dirty drops from 2 -> 1. */
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0);
+  assert(render_has_dirty(r));
+
+  /* Pass 2 into buf[1]: syncs second double buffer -> buf[0] == buf[1]. */
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0);
+  assert(!render_has_dirty(r));
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
+  /* Pass 3 with no changes: 0 damage. */
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg == 0);
+
+  /* Multi-pane binary split + copy selection + tabbar badge. */
+  assert(mux_split_v(mux) == 0);
+  assert(mux_split_h(mux) == 0);
+  assert(mux_enter_copy_mode(mux) == 0);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(!render_has_dirty(r));
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  mux_exit_copy_mode(mux);
+
+  /* Close split back down, write wide glyph then overwrite with narrow 'X'. */
+  assert(mux_close_active_pane(mux) == 0);
+  assert(mux_close_active_pane(mux) == 0);
+  pane = mux_active_pane(mux);
+
+  const char *wide_msg = "\x1b[2;1H\xE4\xB8\xAD";
+  vterm_input_write(pane->vt, wide_msg, strlen(wide_msg));
+  vterm_screen_flush_damage(pane->vtscreen);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+
+  const char *narrow_msg = "\x1b[2;1HX ";
+  vterm_input_write(pane->vt, narrow_msg, strlen(narrow_msg));
+  vterm_screen_flush_damage(pane->vtscreen);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0 && n_dmg < 10);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(!render_has_dirty(r));
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
+  /* Resize / font zoom path. */
+  assert(font_resize(&fs, 22) == 0);
+  assert(render_resize(r, fb_w, fb_h, &fs) == 0);
+  assert(mux_resize(mux, fb_w, fb_h, fs.cell_w, fs.cell_h) == 0);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg == 1 && dmg[0].x2 == (int32_t)fb_w &&
+         dmg[0].y2 == (int32_t)fb_h);
+
+  render_destroy(r);
+  mux_destroy(mux);
+  eloop_destroy(el);
+  free(buf[0]);
+  free(buf[1]);
+  font_destroy(&fs);
+  font_shutdown_global();
+
+  printf("test_render: PASS\n");
+  return 0;
+}

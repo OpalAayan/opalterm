@@ -1,4 +1,5 @@
 #include "app.h"
+#include "core/config.h"
 #include "core/eloop.h"
 #include "core/log.h"
 #include "input/input.h"
@@ -40,11 +41,14 @@ typedef struct {
 
   FontState font;
   bool font_ready;
+  Renderer *renderer;
+  bool pending_redraw;
 
   IpcServer *ipc;
   Mux *mux;
 
   EloopTimer *resume_timer;
+  EloopTimer *dpms_timer;
   int resume_retries;
   bool gui_active;
 } App;
@@ -117,14 +121,98 @@ static void on_mux_empty(void *userdata) {
   eloop_stop(app->el);
 }
 
+static void app_try_render(App *app) {
+  if (!app || app->gui_active || !app->drm_ready || !app->renderer ||
+      !app->mux || !seat_is_active(app->seat) || drm_is_dpms_off(&app->drm))
+    return;
+  if (!mux_needs_render(app->mux) && !app->pending_redraw)
+    return;
+  if (drm_is_flipping(&app->drm)) {
+    app->pending_redraw = true;
+    return;
+  }
+
+  RenderRect damage[64];
+  size_t n_damage = 0;
+  uint32_t *fb = drm_back_pixels(&app->drm);
+  uint32_t stride_px = drm_back_stride_px(&app->drm);
+
+  if (render_frame(app->renderer, fb, stride_px, &app->font, app->mux,
+                   &app->cfg, damage, 64, &n_damage) < 0)
+    return;
+
+  mux_clear_render_flag(app->mux);
+  app->pending_redraw = render_has_dirty(app->renderer);
+
+  if (n_damage == 0)
+    return;
+
+  if (drm_swap(&app->drm, damage, n_damage) < 0) {
+    render_invalidate(app->renderer);
+    app->pending_redraw = true;
+  }
+}
+
+static void on_drm_pflip(void *userdata) {
+  App *app = userdata;
+  app_try_render(app);
+}
+
+static void app_reset_idle_timer(App *app, bool wake_display) {
+  if (!app)
+    return;
+  if (wake_display && app->drm_ready && drm_is_dpms_off(&app->drm)) {
+    if (drm_set_dpms(&app->drm, true) == 0) {
+      if (app->renderer)
+        render_invalidate(app->renderer);
+      app->pending_redraw = true;
+      app_try_render(app);
+    }
+  }
+  if (app->dpms_timer && !app->gui_active && seat_is_active(app->seat) &&
+      app->cfg.dpms_timeout_sec > 0) {
+    uint64_t ms = (uint64_t)app->cfg.dpms_timeout_sec * 1000U;
+    eloop_timer_update(app->dpms_timer, ms, 0);
+  }
+}
+
+static void on_dpms_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
+  (void)timer;
+  (void)exp;
+  App *app = userdata;
+  if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat))
+    return;
+  drm_set_dpms(&app->drm, false);
+}
+
 static int app_zoom_font(App *app, int delta, bool reset) {
   if (!app->font_ready || !app->mux)
     return -EINVAL;
   int target = reset ? app->cfg.font_size : (app->font.px_size + delta);
   if (font_resize(&app->font, target) < 0)
     return -EINVAL;
+  if (app->renderer) {
+    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+    app->pending_redraw = true;
+  }
   return mux_resize(app->mux, app->drm.width, app->drm.height,
                     app->font.cell_w, app->font.cell_h);
+}
+
+static void app_finish_resume(App *app) {
+  if (app->input)
+    input_wake(app->input);
+  if (app->renderer && app->font_ready) {
+    render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+    app->pending_redraw = true;
+  }
+  if (app->mux && app->font_ready) {
+    mux_resize(app->mux, app->drm.width, app->drm.height, app->font.cell_w,
+               app->font.cell_h);
+    mux_request_render(app->mux);
+  }
+  app_reset_idle_timer(app, false);
+  app_try_render(app);
 }
 
 static void on_resume_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
@@ -159,9 +247,7 @@ static void on_resume_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
 
   eloop_timer_update(app->resume_timer, 0, 0);
   app->resume_retries = 0;
-  input_wake(app->input);
-  if (app->mux)
-    mux_request_render(app->mux);
+  app_finish_resume(app);
   LOG_INFO("Resumed DRM and input cleanly.\n");
 }
 
@@ -169,6 +255,8 @@ static void on_seat_disable(void *userdata) {
   App *app = userdata;
   if (app->resume_timer)
     eloop_timer_update(app->resume_timer, 0, 0);
+  if (app->dpms_timer)
+    eloop_timer_update(app->dpms_timer, 0, 0);
   if (app->input)
     input_sleep(app->input);
   if (app->drm_ready)
@@ -188,10 +276,7 @@ static void on_seat_enable(void *userdata) {
     return;
   }
 
-  if (app->input)
-    input_wake(app->input);
-  if (app->mux)
-    mux_request_render(app->mux);
+  app_finish_resume(app);
 }
 
 static int on_gui_acquire(char *err_buf, size_t err_sz, void *userdata) {
@@ -203,6 +288,8 @@ static int on_gui_acquire(char *err_buf, size_t err_sz, void *userdata) {
 
   if (app->resume_timer)
     eloop_timer_update(app->resume_timer, 0, 0);
+  if (app->dpms_timer)
+    eloop_timer_update(app->dpms_timer, 0, 0);
 
   app->gui_active = true;
   if (app->input)
@@ -235,6 +322,27 @@ static void on_udev_input_remove(const char *devnode, void *userdata) {
     input_remove_device(app->input, devnode);
 }
 
+static void on_udev_drm_change(void *userdata) {
+  App *app = userdata;
+  if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat))
+    return;
+
+  int changed = drm_reprobe(&app->drm);
+  if (changed > 0) {
+    if (app->renderer && app->font_ready) {
+      render_resize(app->renderer, app->drm.width, app->drm.height, &app->font);
+      app->pending_redraw = true;
+    }
+    if (app->mux && app->font_ready) {
+      mux_resize(app->mux, app->drm.width, app->drm.height, app->font.cell_w,
+                 app->font.cell_h);
+      mux_request_render(app->mux);
+    }
+    app_reset_idle_timer(app, true);
+    app_try_render(app);
+  }
+}
+
 static int seat_open_dev_cb(const char *path, int *out_dev_id, void *userdata) {
   App *app = userdata;
   return seat_open_device(app->seat, path, out_dev_id);
@@ -249,6 +357,12 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
   App *app = userdata;
   if (!app->mux || app->gui_active || !seat_is_active(app->seat))
     return;
+
+  if (app->drm_ready && drm_is_dpms_off(&app->drm)) {
+    app_reset_idle_timer(app, true);
+    return;
+  }
+  app_reset_idle_timer(app, false);
 
   int vt_num = 0;
   switch (keymap_match_action(ev, &vt_num)) {
@@ -293,6 +407,45 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
     return;
   case KEY_ACTION_ZOOM_RESET:
     app_zoom_font(app, 0, true);
+    return;
+  case KEY_ACTION_SCROLL_UP: {
+    Pane *ap = mux_active_pane(app->mux);
+    int half = (ap && ap->term_rows > 2) ? (ap->term_rows / 2) : 12;
+    mux_scroll_up(app->mux, half);
+    return;
+  }
+  case KEY_ACTION_SCROLL_DOWN: {
+    Pane *ap = mux_active_pane(app->mux);
+    int half = (ap && ap->term_rows > 2) ? (ap->term_rows / 2) : 12;
+    mux_scroll_down(app->mux, half);
+    return;
+  }
+  case KEY_ACTION_COPY_MODE:
+    if (mux_in_copy_mode(app->mux))
+      mux_exit_copy_mode(app->mux);
+    else
+      mux_enter_copy_mode(app->mux);
+    return;
+  case KEY_ACTION_COPY_YANK:
+    if (mux_in_copy_mode(app->mux))
+      mux_copy_yank(app->mux);
+    else
+      mux_enter_copy_mode(app->mux);
+    return;
+  case KEY_ACTION_PASTE:
+    mux_paste(app->mux);
+    return;
+  case KEY_ACTION_RESIZE_LEFT:
+    mux_resize_pane(app->mux, MUX_DIR_LEFT);
+    return;
+  case KEY_ACTION_RESIZE_RIGHT:
+    mux_resize_pane(app->mux, MUX_DIR_RIGHT);
+    return;
+  case KEY_ACTION_RESIZE_UP:
+    mux_resize_pane(app->mux, MUX_DIR_UP);
+    return;
+  case KEY_ACTION_RESIZE_DOWN:
+    mux_resize_pane(app->mux, MUX_DIR_DOWN);
     return;
   case KEY_ACTION_NONE:
     break;
@@ -358,6 +511,43 @@ static int on_ipc_command(const char *cmd, char *err_buf, size_t err_sz,
     rc = app_zoom_font(app, 0, true);
     if (rc < 0)
       snprintf(err_buf, err_sz, "cannot reset zoom");
+  } else if (strcmp(cmd, "--resize-left") == 0) {
+    rc = mux_resize_pane(app->mux, MUX_DIR_LEFT);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot resize split left");
+  } else if (strcmp(cmd, "--resize-right") == 0) {
+    rc = mux_resize_pane(app->mux, MUX_DIR_RIGHT);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot resize split right");
+  } else if (strcmp(cmd, "--resize-up") == 0) {
+    rc = mux_resize_pane(app->mux, MUX_DIR_UP);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot resize split up");
+  } else if (strcmp(cmd, "--resize-down") == 0) {
+    rc = mux_resize_pane(app->mux, MUX_DIR_DOWN);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot resize split down");
+  } else if (strcmp(cmd, "--scroll-up") == 0) {
+    Pane *ap = mux_active_pane(app->mux);
+    int half = (ap && ap->term_rows > 2) ? (ap->term_rows / 2) : 12;
+    rc = mux_scroll_up(app->mux, half);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot scroll up");
+  } else if (strcmp(cmd, "--scroll-down") == 0) {
+    Pane *ap = mux_active_pane(app->mux);
+    int half = (ap && ap->term_rows > 2) ? (ap->term_rows / 2) : 12;
+    rc = mux_scroll_down(app->mux, half);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot scroll down");
+  } else if (strcmp(cmd, "--copy-mode") == 0) {
+    rc = mux_in_copy_mode(app->mux) ? (mux_exit_copy_mode(app->mux), 0)
+                                    : mux_enter_copy_mode(app->mux);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot toggle copy mode");
+  } else if (strcmp(cmd, "--paste") == 0) {
+    rc = mux_paste(app->mux);
+    if (rc < 0)
+      snprintf(err_buf, err_sz, "cannot paste");
   } else {
     snprintf(err_buf, err_sz, "unknown command '%s'", cmd);
     return -EINVAL;
@@ -368,13 +558,7 @@ static int on_ipc_command(const char *cmd, char *err_buf, size_t err_sz,
 
 static void on_post_dispatch(void *userdata) {
   App *app = userdata;
-  if (app->gui_active || !seat_is_active(app->seat) || !app->mux ||
-      !mux_needs_render(app->mux))
-    return;
-
-  render_screen(&app->drm, &app->font, app->mux, &app->cfg);
-  drm_present(&app->drm);
-  mux_clear_render_flag(app->mux);
+  app_try_render(app);
 }
 
 int main(int argc, char **argv) {
@@ -390,7 +574,7 @@ int main(int argc, char **argv) {
   app.cfg = app_config_defaults();
   app.runtime_dir_fd = -1;
   app.drm.fd = -1;
-  app.drm.dev_id = -1;
+  app.drm.seat_dev_id = -1;
 
   TargetUser tu;
   resolve_target_user(&tu);
@@ -398,6 +582,7 @@ int main(int argc, char **argv) {
   app.runtime_dir_fd = runtime_dir_open(tu.uid, tu.gid, app.runtime_dir_path,
                                         sizeof(app.runtime_dir_path));
   log_init_dirfd(app.runtime_dir_fd, tu.uid, tu.gid);
+  config_load_default(&app.cfg, tu.home, tu.uid);
   LOG_INFO("opalterm starting (target uid=%lu)...\n", (unsigned long)tu.uid);
 
   app.el = eloop_create();
@@ -426,13 +611,17 @@ int main(int argc, char **argv) {
   if (!app.seat)
     goto cleanup;
 
-  if (drm_init(&app.drm, app.seat) < 0)
+  if (drm_init(&app.drm, app.seat, app.el, on_drm_pflip, &app) < 0)
     goto cleanup;
   app.drm_ready = true;
 
-  if (font_init(&app.font, &app.cfg) < 0)
+  if (font_init(&app.font, app.cfg.font_family, app.cfg.font_size) < 0)
     goto cleanup;
   app.font_ready = true;
+
+  app.renderer = render_create(app.drm.width, app.drm.height, &app.font);
+  if (!app.renderer)
+    goto cleanup;
 
   InputDeviceOps in_ops = {
       .open_dev = seat_open_dev_cb,
@@ -449,10 +638,16 @@ int main(int argc, char **argv) {
                       on_udev_input_remove, &app);
   if (!app.udev_mon)
     goto cleanup;
+  udev_mon_set_drm_cb(app.udev_mon, on_udev_drm_change);
   udev_mon_scan_inputs(app.udev_mon);
 
   app.resume_timer = eloop_add_timer(app.el, 0, 0, on_resume_timer, &app);
   if (!app.resume_timer)
+    goto cleanup;
+
+  uint64_t dpms_ms = (uint64_t)app.cfg.dpms_timeout_sec * 1000U;
+  app.dpms_timer = eloop_add_timer(app.el, dpms_ms, 0, on_dpms_timer, &app);
+  if (!app.dpms_timer)
     goto cleanup;
 
   PtySpawnOpts spawn_opts = {
@@ -473,11 +668,8 @@ int main(int argc, char **argv) {
 
   eloop_set_post_cb(app.el, on_post_dispatch, &app);
 
-  if (seat_is_active(app.seat)) {
-    render_screen(&app.drm, &app.font, app.mux, &app.cfg);
-    drm_present(&app.drm);
-    mux_clear_render_flag(app.mux);
-  }
+  if (seat_is_active(app.seat))
+    app_try_render(&app);
 
   LOG_INFO("Interactive (rootless libseat + evdev/xkb). Entering epoll loop.\n");
   if (eloop_run(app.el) == 0)
@@ -487,6 +679,10 @@ cleanup:
   if (app.mux) {
     mux_destroy(app.mux);
     app.mux = NULL;
+  }
+  if (app.dpms_timer) {
+    eloop_del_timer(app.el, app.dpms_timer);
+    app.dpms_timer = NULL;
   }
   if (app.resume_timer) {
     eloop_del_timer(app.el, app.resume_timer);
@@ -500,8 +696,13 @@ cleanup:
     input_destroy(app.input);
     app.input = NULL;
   }
+  if (app.renderer) {
+    render_destroy(app.renderer);
+    app.renderer = NULL;
+  }
   if (app.font_ready)
     font_destroy(&app.font);
+  font_shutdown_global();
   if (app.drm_ready)
     drm_destroy(&app.drm, app.seat);
   if (app.seat) {

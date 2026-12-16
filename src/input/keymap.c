@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
-static bool is_modifier_keysym(xkb_keysym_t sym) {
+bool keymap_is_modifier(xkb_keysym_t sym) {
   switch (sym) {
   case XKB_KEY_Shift_L:
   case XKB_KEY_Shift_R:
@@ -207,6 +207,42 @@ KeyAction keymap_match_action(const InputKeyEvent *ev, int *out_vt) {
       return KEY_ACTION_PREV_TAB;
     case XKB_KEY_plus:
       return KEY_ACTION_ZOOM_IN;
+    case XKB_KEY_space:
+    case XKB_KEY_X:
+    case XKB_KEY_x:
+      return KEY_ACTION_COPY_MODE;
+    case XKB_KEY_C:
+    case XKB_KEY_c:
+      return KEY_ACTION_COPY_YANK;
+    case XKB_KEY_V:
+    case XKB_KEY_v:
+      return KEY_ACTION_PASTE;
+    default:
+      break;
+    }
+  }
+
+  if (mods == (INPUT_MOD_ALT | INPUT_MOD_SHIFT)) {
+    switch (sym) {
+    case XKB_KEY_Left:
+      return KEY_ACTION_RESIZE_LEFT;
+    case XKB_KEY_Right:
+      return KEY_ACTION_RESIZE_RIGHT;
+    case XKB_KEY_Up:
+      return KEY_ACTION_RESIZE_UP;
+    case XKB_KEY_Down:
+      return KEY_ACTION_RESIZE_DOWN;
+    default:
+      break;
+    }
+  }
+
+  if (mods == INPUT_MOD_SHIFT) {
+    switch (sym) {
+    case XKB_KEY_Page_Up:
+      return KEY_ACTION_SCROLL_UP;
+    case XKB_KEY_Page_Down:
+      return KEY_ACTION_SCROLL_DOWN;
     default:
       break;
     }
@@ -238,7 +274,7 @@ KeyAction keymap_match_action(const InputKeyEvent *ev, int *out_vt) {
 }
 
 void keymap_feed_vterm(VTerm *vt, Pty *pty, const InputKeyEvent *ev) {
-  if (!vt || !ev || is_modifier_keysym(ev->keysym))
+  if (!vt || !ev || keymap_is_modifier(ev->keysym))
     return;
 
   (void)vterm_obtain_state(vt);

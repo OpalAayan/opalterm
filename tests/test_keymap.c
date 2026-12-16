@@ -68,6 +68,26 @@ static void test_action_matching(void) {
   ev = (InputKeyEvent){.keysym = XKB_KEY_0, .mods = INPUT_MOD_CTRL};
   assert(keymap_match_action(&ev, &vt) == KEY_ACTION_ZOOM_RESET);
 
+  /* Scroll, Copy, Paste, Resize */
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Page_Up, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_UP);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Page_Down, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_DOWN);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_space, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_COPY_MODE);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_C, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_COPY_YANK);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_V, .mods = cs};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_PASTE);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Right,
+                       .mods = INPUT_MOD_ALT | INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_RESIZE_RIGHT);
+
   /* Regular typing must not trigger actions */
   ev = (InputKeyEvent){.keysym = XKB_KEY_c, .mods = INPUT_MOD_CTRL};
   assert(keymap_match_action(&ev, &vt) == KEY_ACTION_NONE);

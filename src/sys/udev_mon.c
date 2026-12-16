@@ -17,6 +17,7 @@ struct UdevMon {
   char seat_name[64];
   udev_input_cb on_input_add;
   udev_input_cb on_input_remove;
+  udev_drm_cb on_drm_change;
   void *userdata;
 };
 
@@ -52,6 +53,11 @@ static void on_udev_event(int fd, uint32_t events, void *userdata) {
         m->on_input_add(node, m->userdata);
       else if (strcmp(action, "remove") == 0 && m->on_input_remove)
         m->on_input_remove(node, m->userdata);
+    } else if (subsys && action && strcmp(subsys, "drm") == 0 &&
+               strcmp(action, "change") == 0 && m->on_drm_change) {
+      const char *hp = udev_device_get_property_value(dev, "HOTPLUG");
+      if (!hp || strcmp(hp, "1") == 0)
+        m->on_drm_change(m->userdata);
     }
 
     udev_device_unref(dev);
@@ -111,6 +117,11 @@ UdevMon *udev_mon_create(Eloop *el, const char *seat_name,
   }
 
   return m;
+}
+
+void udev_mon_set_drm_cb(UdevMon *mon, udev_drm_cb on_drm_change) {
+  if (mon)
+    mon->on_drm_change = on_drm_change;
 }
 
 void udev_mon_destroy(UdevMon *mon) {

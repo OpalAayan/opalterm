@@ -22,8 +22,18 @@ typedef enum {
   KEY_ACTION_ZOOM_IN,
   KEY_ACTION_ZOOM_OUT,
   KEY_ACTION_ZOOM_RESET,
+  KEY_ACTION_SCROLL_UP,
+  KEY_ACTION_SCROLL_DOWN,
+  KEY_ACTION_COPY_MODE,
+  KEY_ACTION_COPY_YANK,
+  KEY_ACTION_PASTE,
+  KEY_ACTION_RESIZE_LEFT,
+  KEY_ACTION_RESIZE_RIGHT,
+  KEY_ACTION_RESIZE_UP,
+  KEY_ACTION_RESIZE_DOWN,
 } KeyAction;
 
+bool keymap_is_modifier(xkb_keysym_t sym);
 KeyAction keymap_match_action(const InputKeyEvent *ev, int *out_vt);
 void keymap_feed_vterm(VTerm *vt, Pty *pty, const InputKeyEvent *ev);
 

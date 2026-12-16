@@ -1,0 +1,28 @@
+# opalterm INI configuration
+# User path:   ~/.config/opalterm/config  (or $XDG_CONFIG_HOME/opalterm/config)
+# System path: /etc/opalterm/config
+# Symlinks and files > 64 KiB are rejected for safety.
+
+[font]
+# Any Fontconfig pattern (auto-resolves regular, bold, italic, bold-italic + fallback)
+family = "monospace"
+# Pixel size clamped to [8, 72]
+size = 20
+
+[terminal]
+# Lines per pane kept in circular scrollback ring [100, 100000]
+scrollback_lines = 10000
+# Idle DPMS display blanking timeout in seconds [0, 86400] (0 disables DPMS)
+dpms_timeout = 300
+
+[colors]
+# Colors accept #RRGGBB, 0xRRGGBB, or 0x00RRGGBB (Nord defaults shown)
+background    = #2E3440
+foreground    = #D8DEE9
+cursor_bg     = #D8DEE9
+cursor_fg     = #2E3440
+selection_bg  = #4C566A
+selection_fg  = #ECEFF4
+tabbar_bg     = #3B4252
+tabbar_fg     = #D8DEE9
+tabbar_active = #88C0D0
