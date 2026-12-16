@@ -1,11 +1,10 @@
 # Compiled binaries
 opalterm
-drm_canvas
-evdev_test
-pty_engine
+build/
 
-# Object files
+# Object and dependency files
 *.o
+*.d
 
 # Logs
 *.log
