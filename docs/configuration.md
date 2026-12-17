@@ -48,3 +48,23 @@ All color keys accept `#RRGGBB`, `0xRRGGBB`, or `0x00RRGGBB`:
 | `tabbar_active` | `#88C0D0` | Active tab underline, bell accent & status badge |
 | `tabbar_active_bg` | `#3B4252` | Active tab pill fill |
 | `border_color` | `#434C5E` | Tab bar bottom hairline & split pane dividers |
+
+### `[mouse]`
+
+| Key | Type | Range / Default | Notes |
+|-----|------|-----------------|-------|
+| `enabled` (alias `mouse_enabled`) | Boolean | `true` | Enable evdev mouse, touchpad & VM-tablet pointer support |
+| `natural_scrolling` (alias `natural_scroll`) | Boolean | `false` | Reverse wheel scroll direction (`true`/`false`/`yes`/`no`/`1`/`0`) |
+| `scroll_lines` (alias `mouse_scroll_lines`) | Integer | `[1, 20]`, default `3` | Lines scrolled per wheel detent when not captured by TUI app |
+
+### `[keybindings]`
+
+Override any multiplexer shortcut cleanly under `[keybindings]` (alias `[keys]`):
+
+- Format: `action = combo[, combo2, ...]`, e.g. `new_tab = ctrl+t`, `split_v = ctrl+l`, `next_tab = ctrl+tab, alt+right`.
+- Unbinding: set an action to `none`, `disabled`, or `unbind` (e.g. `paste = none`).
+- Modifiers: `ctrl` (`control`), `shift`, `alt` (`mod1`/`meta`), `super` (`logo`/`mod4`/`win`).
+- Key names: any XKB keysym name (case-insensitive) plus aliases `pgup`/`pgdn`, `up`/`down`/`left`/`right`, `esc`, `enter`, `bs`, `del`, `ins`, `space`, `plus` (`+`), `minus` (`-`), `equal` (`=`), `backslash` (`\`), `bar` (`|`), `slash` (`/`).
+- Shifted punctuation equivalence: combinations with `shift` match both shifted and unshifted symbol pairs (for example `ctrl+shift+\` also matches XKB `ctrl+shift+|`).
+- Note: Setting an action in `[keybindings]` replaces all compiled default bindings for that action; `Ctrl+Alt+F1..F12` VT switching is always kept active.
+- Actions: `new_tab`, `close_pane`, `next_tab`, `prev_tab`, `tab_1`..`tab_9`, `split_v`, `split_h`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `zoom_in`, `zoom_out`, `zoom_reset`, `scroll_up` (`scroll_page_up`), `scroll_down` (`scroll_page_down`), `scroll_line_up`, `scroll_line_down`, `scroll_top`, `scroll_bottom`, `copy_mode`, `copy_yank` (`copy`), `paste`.

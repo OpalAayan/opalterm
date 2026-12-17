@@ -43,6 +43,14 @@ typedef struct {
   DrmBuffer bufs[2];
   int front_buf;
 
+  DrmBuffer cursor_buf;
+  uint32_t cursor_w;
+  uint32_t cursor_h;
+  int32_t cursor_hot_x;
+  int32_t cursor_hot_y;
+  bool hw_cursor_ok;
+  bool hw_cursor_visible;
+
   drmModeCrtc *saved_crtc;
   bool pflip_pending;
   bool suspended;
@@ -104,6 +112,12 @@ int drm_reprobe(DrmState *drm);
 
 /* Toggle monitor power state (DPMS ON / OFF). */
 int drm_set_dpms(DrmState *drm, bool on);
+
+/* True if driver supports hardware cursor plane (DRM_CAP_CURSOR_*). */
+bool drm_has_hw_cursor(const DrmState *drm);
+
+/* Show/move or hide the DRM hardware cursor plane at pixel (x, y). */
+int drm_cursor_update(DrmState *drm, bool visible, int x, int y);
 
 static inline bool drm_is_dpms_off(const DrmState *drm) {
   return drm->dpms_off;

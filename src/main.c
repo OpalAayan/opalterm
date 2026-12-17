@@ -201,9 +201,12 @@ static int app_zoom_font(App *app, int delta, bool reset) {
 }
 
 static void app_finish_resume(App *app) {
-  if (app->input)
+  if (app->input) {
     input_wake(app->input);
+    input_set_pointer_bounds(app->input, app->drm.width, app->drm.height);
+  }
   if (app->renderer && app->font_ready) {
+    render_set_sw_pointer(app->renderer, false, 0, 0);
     render_resize(app->renderer, app->drm.width, app->drm.height, &app->font,
                   &app->cfg);
     app->pending_redraw = true;
@@ -331,7 +334,10 @@ static void on_udev_drm_change(void *userdata) {
 
   int changed = drm_reprobe(&app->drm);
   if (changed > 0) {
+    if (app->input)
+      input_set_pointer_bounds(app->input, app->drm.width, app->drm.height);
     if (app->renderer && app->font_ready) {
+      render_set_sw_pointer(app->renderer, false, 0, 0);
       render_resize(app->renderer, app->drm.width, app->drm.height, &app->font,
                     &app->cfg);
       app->pending_redraw = true;
@@ -367,10 +373,10 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
   }
   app_reset_idle_timer(app, false);
 
-  int vt_num = 0;
-  switch (keymap_match_action(ev, &vt_num)) {
+  int param = 0;
+  switch (keymap_match_table(&app->cfg.keybinds, ev, &param)) {
   case KEY_ACTION_VT_SWITCH:
-    seat_switch_vt(app->seat, vt_num);
+    seat_switch_vt(app->seat, param);
     return;
   case KEY_ACTION_NEW_TAB:
     mux_new_tab(app->mux);
@@ -423,18 +429,32 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
     mux_scroll_down(app->mux, half);
     return;
   }
+  case KEY_ACTION_SCROLL_LINE_UP:
+    mux_scroll_up(app->mux, 1);
+    return;
+  case KEY_ACTION_SCROLL_LINE_DOWN:
+    mux_scroll_down(app->mux, 1);
+    return;
+  case KEY_ACTION_SCROLL_TOP:
+    mux_scroll_top(app->mux);
+    return;
+  case KEY_ACTION_SCROLL_BOTTOM:
+    mux_scroll_bottom(app->mux);
+    return;
   case KEY_ACTION_COPY_MODE:
     if (mux_in_copy_mode(app->mux))
       mux_exit_copy_mode(app->mux);
     else
       mux_enter_copy_mode(app->mux);
     return;
-  case KEY_ACTION_COPY_YANK:
-    if (mux_in_copy_mode(app->mux))
+  case KEY_ACTION_COPY_YANK: {
+    Pane *ap = mux_active_pane(app->mux);
+    if (mux_in_copy_mode(app->mux) || (ap && ap->mouse_sel.active))
       mux_copy_yank(app->mux);
     else
       mux_enter_copy_mode(app->mux);
     return;
+  }
   case KEY_ACTION_PASTE:
     mux_paste(app->mux);
     return;
@@ -450,11 +470,40 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
   case KEY_ACTION_RESIZE_DOWN:
     mux_resize_pane(app->mux, MUX_DIR_DOWN);
     return;
+  case KEY_ACTION_TAB_SELECT:
+    if (param >= 1)
+      mux_select_tab(app->mux, (size_t)(param - 1));
+    return;
   case KEY_ACTION_NONE:
     break;
   }
 
   mux_handle_key(app->mux, ev);
+}
+
+static void on_pointer_event(const InputPointerEvent *ev, void *userdata) {
+  App *app = userdata;
+  if (!app || !app->mux || app->gui_active || !seat_is_active(app->seat))
+    return;
+
+  if (app->drm_ready && drm_is_dpms_off(&app->drm)) {
+    app_reset_idle_timer(app, true);
+    return;
+  }
+  app_reset_idle_timer(app, false);
+
+  if (app->cfg.mouse_enabled && app->drm_ready) {
+    bool vis = (ev->kind != INPUT_PTR_HIDE);
+    if (drm_cursor_update(&app->drm, vis, ev->x, ev->y) == -ENOTSUP ||
+        !drm_has_hw_cursor(&app->drm)) {
+      if (app->renderer)
+        render_set_sw_pointer(app->renderer, vis, ev->x, ev->y);
+    } else if (app->renderer) {
+      render_set_sw_pointer(app->renderer, false, 0, 0);
+    }
+  }
+
+  mux_handle_pointer(app->mux, ev);
 }
 
 static int on_ipc_command(const char *cmd, char *err_buf, size_t err_sz,
@@ -637,6 +686,11 @@ int main(int argc, char **argv) {
   app.input = input_create(app.el, &in_ops, on_key_event, &app);
   if (!app.input)
     goto cleanup;
+  if (app.cfg.mouse_enabled) {
+    input_set_pointer_cb(app.input, on_pointer_event, &app);
+    input_set_pointer_bounds(app.input, app.drm.width, app.drm.height);
+    input_set_natural_scroll(app.input, app.cfg.natural_scrolling);
+  }
 
   app.udev_mon =
       udev_mon_create(app.el, seat_name(app.seat), on_udev_input_add,

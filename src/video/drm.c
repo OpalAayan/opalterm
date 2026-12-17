@@ -469,6 +469,110 @@ static int open_card_node(DrmState *drm, Seat *seat) {
   return -ENODEV;
 }
 
+static void paint_ibeam_cursor(uint32_t *px, uint32_t stride_px, uint32_t w,
+                               uint32_t h, int32_t hot_x, int32_t hot_y) {
+  /* 9x19 I-beam centered at (hot_x=4, hot_y=9): dark 1px outline + Nord #ECEFF4 core */
+  static const char *glyph[19] = {
+      "ooooooooo",
+      "oWWWWWWWo",
+      "oooWWoooo",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "oooWWoooo",
+      "oWWWWWWWo",
+      "ooooooooo",
+  };
+  (void)hot_x;
+  (void)hot_y;
+  for (uint32_t y = 0; y < 19U && y < h; y++) {
+    for (uint32_t x = 0; x < 9U && x < w; x++) {
+      char c = glyph[y][x];
+      if (c == 'o')
+        px[y * stride_px + x] = 0xFF1E222AU;
+      else if (c == 'W')
+        px[y * stride_px + x] = 0xFFECEFF4U;
+    }
+  }
+}
+
+static void init_hw_cursor(DrmState *drm) {
+  drm->hw_cursor_ok = false;
+  drm->hw_cursor_visible = false;
+  if (!drm || drm->fd < 0)
+    return;
+
+  uint64_t cw = 64, ch = 64;
+  (void)drmGetCap(drm->fd, DRM_CAP_CURSOR_WIDTH, &cw);
+  (void)drmGetCap(drm->fd, DRM_CAP_CURSOR_HEIGHT, &ch);
+  if (cw < 16U)
+    cw = 64U;
+  if (ch < 24U)
+    ch = 64U;
+  if (cw > 256U)
+    cw = 256U;
+  if (ch > 256U)
+    ch = 256U;
+
+  struct drm_mode_create_dumb creq = {
+      .width = (uint32_t)cw,
+      .height = (uint32_t)ch,
+      .bpp = 32,
+  };
+  if (drmIoctl(drm->fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
+    return;
+
+  DrmBuffer *cb = &drm->cursor_buf;
+  memset(cb, 0, sizeof(*cb));
+  cb->handle = creq.handle;
+  cb->pitch = creq.pitch;
+  cb->size = creq.size;
+
+  struct drm_mode_map_dumb mreq = {.handle = cb->handle};
+  if (drmIoctl(drm->fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq) < 0) {
+    destroy_dumb_buffer(drm->fd, cb);
+    return;
+  }
+
+  void *map = mmap(NULL, (size_t)cb->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   drm->fd, (off_t)mreq.offset);
+  if (map == MAP_FAILED) {
+    destroy_dumb_buffer(drm->fd, cb);
+    return;
+  }
+
+  cb->map = (uint32_t *)map;
+  memset(cb->map, 0, (size_t)cb->size);
+  drm->cursor_w = (uint32_t)cw;
+  drm->cursor_h = (uint32_t)ch;
+  drm->cursor_hot_x = 4;
+  drm->cursor_hot_y = 9;
+  paint_ibeam_cursor(cb->map, cb->pitch / 4U, drm->cursor_w, drm->cursor_h,
+                     drm->cursor_hot_x, drm->cursor_hot_y);
+
+  if (drmModeSetCursor2(drm->fd, drm->crtc_id, cb->handle, drm->cursor_w,
+                        drm->cursor_h, drm->cursor_hot_x,
+                        drm->cursor_hot_y) == 0) {
+    drmModeSetCursor2(drm->fd, drm->crtc_id, 0, 0, 0, 0, 0);
+    drm->hw_cursor_ok = true;
+    LOG_INFO("DRM hardware cursor enabled (%ux%u)\n", drm->cursor_w,
+             drm->cursor_h);
+  } else {
+    destroy_dumb_buffer(drm->fd, cb);
+    LOG_INFO("DRM hardware cursor unavailable; using software pointer fallback\n");
+  }
+}
+
 static void release_device_state(DrmState *drm) {
   if (!drm)
     return;
@@ -482,6 +586,12 @@ static void release_device_state(DrmState *drm) {
     if (drm->pflip_pending)
       drm_wait_pflip(drm, 100);
     drm->pflip_pending = false;
+
+    if (drm->hw_cursor_visible)
+      drmModeSetCursor2(drm->fd, drm->crtc_id, 0, 0, 0, 0, 0);
+    drm->hw_cursor_visible = false;
+    drm->hw_cursor_ok = false;
+    destroy_dumb_buffer(drm->fd, &drm->cursor_buf);
 
     if (drm->mode_blob_id != 0) {
       drmModeDestroyPropertyBlob(drm->fd, drm->mode_blob_id);
@@ -561,6 +671,8 @@ static int setup_device_state(DrmState *drm) {
   if (rc < 0)
     return rc;
 
+  init_hw_cursor(drm);
+
   if (drm->eloop && !drm->eloop_fd) {
     drm->eloop_fd =
         eloop_add_fd(drm->eloop, drm->fd, EPOLLIN, on_drm_fd, drm);
@@ -581,6 +693,7 @@ int drm_clear_planes(DrmState *drm) {
     return -EINVAL;
 
   drmModeSetCursor(drm->fd, drm->crtc_id, 0, 0, 0);
+  drm->hw_cursor_visible = false;
 
   drmModePlaneRes *pres = drmModeGetPlaneResources(drm->fd);
   if (!pres)
@@ -800,6 +913,7 @@ int drm_suspend(DrmState *drm, Seat *seat, bool release_device) {
   drm->pflip_pending = false;
 
   if (drmIsMaster(drm->fd)) {
+    drm_cursor_update(drm, false, 0, 0);
     drm_clear_planes(drm);
     if (drmDropMaster(drm->fd) < 0)
       LOG_WARN("drmDropMaster: %s\n", strerror(errno));
@@ -915,6 +1029,12 @@ int drm_reprobe(DrmState *drm) {
     drm_wait_pflip(drm, 100);
   drm->pflip_pending = false;
 
+  if (drm->hw_cursor_visible)
+    drmModeSetCursor2(drm->fd, drm->crtc_id, 0, 0, 0, 0, 0);
+  drm->hw_cursor_visible = false;
+  drm->hw_cursor_ok = false;
+  destroy_dumb_buffer(drm->fd, &drm->cursor_buf);
+
   destroy_dumb_buffer(drm->fd, &drm->bufs[0]);
   destroy_dumb_buffer(drm->fd, &drm->bufs[1]);
   if (drm->mode_blob_id != 0) {
@@ -950,6 +1070,8 @@ int drm_reprobe(DrmState *drm) {
     return rc;
   }
 
+  init_hw_cursor(drm);
+
   LOG_INFO("DRM hotplug applied: conn=%u crtc=%u mode=%ux%u@%uHz\n",
            drm->conn_id, drm->crtc_id, drm->width, drm->height,
            drm->mode.vrefresh);
@@ -966,6 +1088,8 @@ int drm_set_dpms(DrmState *drm, bool on) {
     drm_wait_pflip(drm, 100);
     drm->pflip_pending = false;
   }
+  if (!on)
+    drm_cursor_update(drm, false, 0, 0);
 
   if (on) {
     if (drm->conn_dpms_prop != 0 && !drm->atomic_supported) {
@@ -1006,6 +1130,40 @@ int drm_set_dpms(DrmState *drm, bool on) {
   }
 
   return -ENOTSUP;
+}
+
+bool drm_has_hw_cursor(const DrmState *drm) {
+  return drm && drm->hw_cursor_ok;
+}
+
+int drm_cursor_update(DrmState *drm, bool visible, int x, int y) {
+  if (!drm || drm->fd < 0 || drm->suspended || drm->dpms_off)
+    return visible ? -EAGAIN : 0;
+  if (!drm->hw_cursor_ok)
+    return visible ? -ENOTSUP : 0;
+
+  if (!visible) {
+    if (drm->hw_cursor_visible) {
+      drmModeSetCursor2(drm->fd, drm->crtc_id, 0, 0, 0, 0, 0);
+      drm->hw_cursor_visible = false;
+    }
+    return 0;
+  }
+
+  if (!drm->hw_cursor_visible) {
+    if (drmModeSetCursor2(drm->fd, drm->crtc_id, drm->cursor_buf.handle,
+                          drm->cursor_w, drm->cursor_h, drm->cursor_hot_x,
+                          drm->cursor_hot_y) != 0) {
+      drm->hw_cursor_ok = false;
+      destroy_dumb_buffer(drm->fd, &drm->cursor_buf);
+      return -ENOTSUP;
+    }
+    drm->hw_cursor_visible = true;
+  }
+
+  if (drmModeMoveCursor(drm->fd, drm->crtc_id, x, y) != 0)
+    return -errno;
+  return 0;
 }
 
 void drm_destroy(DrmState *drm, Seat *seat) {

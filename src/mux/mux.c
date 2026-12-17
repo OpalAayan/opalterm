@@ -4,7 +4,9 @@
 #include "core/log.h"
 #include "input/keymap.h"
 
+#include <ctype.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
@@ -34,6 +36,10 @@ struct Mux {
 
   char *clipboard;
   size_t clipboard_len;
+
+  Pane *mouse_drag_pane;
+  Pane *vterm_grab_pane;
+  int vterm_grab_btn;
 
   bool need_render;
   bool destroying;
@@ -266,6 +272,15 @@ static void on_pty_eof(Pty *pty, void *userdata) {
 static void pane_destroy(Pane *pane) {
   if (!pane)
     return;
+  if (pane->tab && pane->tab->mux) {
+    Mux *mux = pane->tab->mux;
+    if (mux->mouse_drag_pane == pane)
+      mux->mouse_drag_pane = NULL;
+    if (mux->vterm_grab_pane == pane) {
+      mux->vterm_grab_pane = NULL;
+      mux->vterm_grab_btn = 0;
+    }
+  }
   if (pane->pty) {
     pty_destroy(pane->pty);
     pane->pty = NULL;
@@ -623,6 +638,20 @@ int mux_prev_tab(Mux *mux) {
   return 0;
 }
 
+int mux_select_tab(Mux *mux, size_t index) {
+  if (!mux || mux->num_tabs == 0 || index >= mux->num_tabs)
+    return -EINVAL;
+  if (mux->active_tab == index)
+    return 0;
+  mux->active_tab = index;
+  mux->mouse_drag_pane = NULL;
+  mux->vterm_grab_pane = NULL;
+  mux->vterm_grab_btn = 0;
+  mux->layout_gen++;
+  mux->need_render = true;
+  return 0;
+}
+
 static int mux_split_active(Mux *mux, LayoutKind kind) {
   if (!mux || mux->num_tabs == 0)
     return -EINVAL;
@@ -741,6 +770,7 @@ int mux_resize(Mux *mux, uint32_t screen_w, uint32_t screen_h, int cell_w,
 }
 
 static void clamp_copy_viewport(Pane *pane) {
+  size_t old_off = pane->scroll_offset;
   size_t sb_n = scrollback_count(pane->scrollback);
   int min_line = -(int)sb_n;
   int max_line = pane->term_rows - 1;
@@ -764,11 +794,12 @@ static void clamp_copy_viewport(Pane *pane) {
   }
   if (pane->scroll_offset > sb_n)
     pane->scroll_offset = sb_n;
+  if (pane->scroll_offset != old_off && pane->tab && pane->tab->mux)
+    pane->tab->mux->layout_gen++;
 }
 
-int mux_scroll_up(Mux *mux, int lines) {
-  Pane *pane = mux_active_pane(mux);
-  if (!pane || lines <= 0)
+static int scroll_pane_up(Mux *mux, Pane *pane, int lines) {
+  if (!mux || !pane || lines <= 0)
     return -EINVAL;
   size_t sb_n = scrollback_count(pane->scrollback);
   size_t next = pane->scroll_offset + (size_t)lines;
@@ -782,15 +813,47 @@ int mux_scroll_up(Mux *mux, int lines) {
   return 0;
 }
 
-int mux_scroll_down(Mux *mux, int lines) {
-  Pane *pane = mux_active_pane(mux);
-  if (!pane || lines <= 0)
+static int scroll_pane_down(Mux *mux, Pane *pane, int lines) {
+  if (!mux || !pane || lines <= 0)
     return -EINVAL;
   size_t next =
       (pane->scroll_offset > (size_t)lines) ? (pane->scroll_offset - (size_t)lines)
                                             : 0;
   if (next != pane->scroll_offset) {
     pane->scroll_offset = next;
+    mux->layout_gen++;
+    mux->need_render = true;
+  }
+  return 0;
+}
+
+int mux_scroll_up(Mux *mux, int lines) {
+  return scroll_pane_up(mux, mux_active_pane(mux), lines);
+}
+
+int mux_scroll_down(Mux *mux, int lines) {
+  return scroll_pane_down(mux, mux_active_pane(mux), lines);
+}
+
+int mux_scroll_top(Mux *mux) {
+  Pane *pane = mux_active_pane(mux);
+  if (!pane)
+    return -EINVAL;
+  size_t sb_n = scrollback_count(pane->scrollback);
+  if (pane->scroll_offset != sb_n) {
+    pane->scroll_offset = sb_n;
+    mux->layout_gen++;
+    mux->need_render = true;
+  }
+  return 0;
+}
+
+int mux_scroll_bottom(Mux *mux) {
+  Pane *pane = mux_active_pane(mux);
+  if (!pane)
+    return -EINVAL;
+  if (pane->scroll_offset != 0) {
+    pane->scroll_offset = 0;
     mux->layout_gen++;
     mux->need_render = true;
   }
@@ -813,10 +876,13 @@ int mux_enter_copy_mode(Mux *mux) {
 
   pane->copy.active = true;
   pane->copy.selecting = false;
+  pane->copy.search_input = false;
+  pane->copy.search_no_match = false;
   pane->copy.cursor_line = start_line;
   pane->copy.cursor_col = cpos.col;
   pane->copy.anchor_line = start_line;
   pane->copy.anchor_col = cpos.col;
+  pane->mouse_sel.active = false;
   clamp_copy_viewport(pane);
   mux->layout_gen++;
   mux->need_render = true;
@@ -829,6 +895,8 @@ void mux_exit_copy_mode(Mux *mux) {
     return;
   pane->copy.active = false;
   pane->copy.selecting = false;
+  pane->copy.search_input = false;
+  pane->copy.search_no_match = false;
   pane->scroll_offset = 0;
   mux->layout_gen++;
   mux->need_render = true;
@@ -881,12 +949,8 @@ static bool buf_append(char **buf, size_t *len, size_t *cap, const char *s,
   return true;
 }
 
-static void ordered_copy_bounds(const Pane *pane, int *s_line, int *s_col,
-                                int *e_line, int *e_col) {
-  int l1 = pane->copy.anchor_line;
-  int c1 = pane->copy.anchor_col;
-  int l2 = pane->copy.cursor_line;
-  int c2 = pane->copy.cursor_col;
+static void ordered_rect_bounds(int l1, int c1, int l2, int c2, int *s_line,
+                                int *s_col, int *e_line, int *e_col) {
   if (l1 > l2 || (l1 == l2 && c1 > c2)) {
     *s_line = l2;
     *s_col = c2;
@@ -900,20 +964,38 @@ static void ordered_copy_bounds(const Pane *pane, int *s_line, int *s_col,
   }
 }
 
-bool pane_copy_cell_selected(const Pane *pane, int logical_line, int col) {
-  if (!pane || !pane->copy.active || !pane->copy.selecting)
-    return false;
-
+static bool cell_in_rect(int line, int col, int l1, int c1, int l2, int c2) {
   int sl = 0, sc = 0, el = 0, ec = 0;
-  ordered_copy_bounds(pane, &sl, &sc, &el, &ec);
-
-  if (logical_line < sl || logical_line > el)
+  ordered_rect_bounds(l1, c1, l2, c2, &sl, &sc, &el, &ec);
+  if (line < sl || line > el)
     return false;
-  if (logical_line == sl && col < sc)
+  if (line == sl && col < sc)
     return false;
-  if (logical_line == el && col > ec)
+  if (line == el && col > ec)
     return false;
   return true;
+}
+
+bool pane_cell_selected(const Pane *pane, int logical_line, int col) {
+  if (!pane)
+    return false;
+  if (pane->copy.active && pane->copy.selecting &&
+      cell_in_rect(logical_line, col, pane->copy.anchor_line,
+                   pane->copy.anchor_col, pane->copy.cursor_line,
+                   pane->copy.cursor_col)) {
+    return true;
+  }
+  if (pane->mouse_sel.active &&
+      cell_in_rect(logical_line, col, pane->mouse_sel.anchor_line,
+                   pane->mouse_sel.anchor_col, pane->mouse_sel.end_line,
+                   pane->mouse_sel.end_col)) {
+    return true;
+  }
+  return false;
+}
+
+bool pane_copy_cell_selected(const Pane *pane, int logical_line, int col) {
+  return pane_cell_selected(pane, logical_line, col);
 }
 
 int pane_get_logical_cell(const Pane *pane, int logical_line, int col,
@@ -951,18 +1033,10 @@ int pane_get_logical_cell(const Pane *pane, int logical_line, int col,
   return 0;
 }
 
-int mux_copy_yank(Mux *mux) {
-  Pane *pane = mux_active_pane(mux);
-  if (!mux || !pane || !pane->copy.active)
+static int yank_range_to_clipboard(Mux *mux, const Pane *pane, int sl, int sc,
+                                   int el, int ec) {
+  if (!mux || !pane)
     return -EINVAL;
-
-  int sl = 0, sc = 0, el = 0, ec = 0;
-  if (pane->copy.selecting) {
-    ordered_copy_bounds(pane, &sl, &sc, &el, &ec);
-  } else {
-    sl = el = pane->copy.cursor_line;
-    sc = ec = pane->copy.cursor_col;
-  }
 
   char *out = NULL;
   size_t out_len = 0;
@@ -1028,6 +1102,42 @@ int mux_copy_yank(Mux *mux) {
   free(mux->clipboard);
   mux->clipboard = out;
   mux->clipboard_len = out_len;
+  return 0;
+}
+
+int mux_copy_yank(Mux *mux) {
+  Pane *pane = mux_active_pane(mux);
+  if (!mux || !pane)
+    return -EINVAL;
+
+  if (!pane->copy.active) {
+    if (!pane->mouse_sel.active)
+      return -EINVAL;
+    int sl = 0, sc = 0, el = 0, ec = 0;
+    ordered_rect_bounds(pane->mouse_sel.anchor_line,
+                        pane->mouse_sel.anchor_col, pane->mouse_sel.end_line,
+                        pane->mouse_sel.end_col, &sl, &sc, &el, &ec);
+    int rc = yank_range_to_clipboard(mux, pane, sl, sc, el, ec);
+    if (rc < 0)
+      return rc;
+    pane->mouse_sel.active = false;
+    mux->need_render = true;
+    return 0;
+  }
+
+  int sl = 0, sc = 0, el = 0, ec = 0;
+  if (pane->copy.selecting) {
+    ordered_rect_bounds(pane->copy.anchor_line, pane->copy.anchor_col,
+                        pane->copy.cursor_line, pane->copy.cursor_col, &sl, &sc,
+                        &el, &ec);
+  } else {
+    sl = el = pane->copy.cursor_line;
+    sc = ec = pane->copy.cursor_col;
+  }
+
+  int rc = yank_range_to_clipboard(mux, pane, sl, sc, el, ec);
+  if (rc < 0)
+    return rc;
 
   mux_exit_copy_mode(mux);
   return 0;
@@ -1085,10 +1195,199 @@ int mux_feed_input(Mux *mux, const char *data, size_t len) {
   return pty_write(pane->pty, data, len);
 }
 
+static bool ci_utf8_prefix(const char *hay, size_t hay_rem,
+                           const char *needle, size_t needle_len) {
+  if (hay_rem < needle_len)
+    return false;
+  for (size_t i = 0; i < needle_len; i++) {
+    unsigned char a = (unsigned char)hay[i];
+    unsigned char b = (unsigned char)needle[i];
+    if (a < 0x80U && b < 0x80U) {
+      if (tolower(a) != tolower(b))
+        return false;
+    } else if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool search_line_col(const Pane *pane, int line, const char *query,
+                            size_t qlen, int min_col, int max_col,
+                            bool forward, int *out_col) {
+  if (!pane || !query || qlen == 0 || pane->term_cols <= 0)
+    return false;
+
+  int ncols = pane->term_cols;
+  char *text = malloc((size_t)ncols * 4U + 1U);
+  int *byte_col = malloc(((size_t)ncols * 4U + 1U) * sizeof(int));
+  if (!text || !byte_col) {
+    free(text);
+    free(byte_col);
+    return false;
+  }
+
+  size_t len = 0;
+  for (int col = 0; col < ncols; col++) {
+    VTermScreenCell cell;
+    if (pane_get_logical_cell(pane, line, col, &cell) < 0)
+      continue;
+    if (cell.width == 0)
+      continue;
+    uint32_t cp = cell.chars[0];
+    if (cp == 0)
+      cp = ' ';
+    char utf8[4];
+    size_t n = encode_utf8(cp, utf8);
+    for (size_t k = 0; k < n; k++) {
+      byte_col[len] = col;
+      text[len++] = utf8[k];
+    }
+  }
+  text[len] = '\0';
+
+  bool found = false;
+  if (len >= qlen) {
+    if (forward) {
+      for (size_t pos = 0; pos <= len - qlen; pos++) {
+        int col = byte_col[pos];
+        if (col < min_col || col > max_col)
+          continue;
+        if (ci_utf8_prefix(text + pos, len - pos, query, qlen)) {
+          *out_col = col;
+          found = true;
+          break;
+        }
+      }
+    } else {
+      for (size_t pos = len - qlen + 1U; pos > 0; pos--) {
+        size_t idx = pos - 1U;
+        int col = byte_col[idx];
+        if (col < min_col || col > max_col)
+          continue;
+        if (ci_utf8_prefix(text + idx, len - idx, query, qlen)) {
+          *out_col = col;
+          found = true;
+          break;
+        }
+      }
+    }
+  }
+
+  free(text);
+  free(byte_col);
+  return found;
+}
+
+static void pane_run_search(Pane *pane, bool forward, bool skip_current) {
+  if (!pane || pane->copy.search_len == 0)
+    return;
+
+  int min_line = -(int)scrollback_count(pane->scrollback);
+  int max_line = pane->term_rows - 1;
+  int total = max_line - min_line + 1;
+  if (total <= 0)
+    return;
+
+  int start_line = pane->copy.cursor_line;
+  int start_col = pane->copy.cursor_col;
+  int found_line = start_line;
+  int found_col = start_col;
+  bool found = false;
+
+  for (int step = 0; step <= total; step++) {
+    int offset = forward ? step : -step;
+    int idx = (start_line - min_line + offset) % total;
+    if (idx < 0)
+      idx += total;
+    int line = min_line + idx;
+
+    int cmin = 0;
+    int cmax = pane->term_cols - 1;
+    if (step == 0 && skip_current) {
+      if (forward)
+        cmin = start_col + 1;
+      else
+        cmax = start_col - 1;
+    } else if (step == total && skip_current) {
+      if (forward)
+        cmax = start_col;
+      else
+        cmin = start_col;
+    }
+
+    if (cmin <= cmax &&
+        search_line_col(pane, line, pane->copy.search_query,
+                        pane->copy.search_len, cmin, cmax, forward,
+                        &found_col)) {
+      found_line = line;
+      found = true;
+      break;
+    }
+  }
+
+  pane->copy.search_no_match = !found;
+  if (found) {
+    pane->copy.cursor_line = found_line;
+    pane->copy.cursor_col = found_col;
+    clamp_copy_viewport(pane);
+  }
+}
+
 static void handle_copy_mode_key(Mux *mux, Pane *pane,
                                  const InputKeyEvent *ev) {
   uint32_t mods = ev->mods & ~(uint32_t)INPUT_MOD_LOCK;
   xkb_keysym_t sym = ev->keysym;
+
+  if (pane->copy.search_input) {
+    if (sym == XKB_KEY_Escape) {
+      pane->copy.search_input = false;
+      mux->need_render = true;
+      return;
+    }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+      pane->copy.search_input = false;
+      pane_run_search(pane, pane->copy.search_forward, false);
+      mux->need_render = true;
+      return;
+    }
+    if (sym == XKB_KEY_BackSpace) {
+      while (pane->copy.search_len > 0 &&
+             ((unsigned char)pane->copy.search_query[pane->copy.search_len - 1U] &
+              0xC0U) == 0x80U) {
+        pane->copy.search_len--;
+      }
+      if (pane->copy.search_len > 0)
+        pane->copy.search_len--;
+      pane->copy.search_query[pane->copy.search_len] = '\0';
+      pane->copy.search_no_match = false;
+      mux->need_render = true;
+      return;
+    }
+    if (ev->codepoint >= 0x20U && (mods & ~(uint32_t)INPUT_MOD_SHIFT) == 0) {
+      char utf8[4];
+      size_t n = encode_utf8(ev->codepoint, utf8);
+      if (n > 0 &&
+          pane->copy.search_len + n < sizeof(pane->copy.search_query)) {
+        memcpy(pane->copy.search_query + pane->copy.search_len, utf8, n);
+        pane->copy.search_len += n;
+        pane->copy.search_query[pane->copy.search_len] = '\0';
+        pane->copy.search_no_match = false;
+        mux->need_render = true;
+      }
+    }
+    return;
+  }
+
+  if (sym == XKB_KEY_slash && (mods & ~(uint32_t)INPUT_MOD_SHIFT) == 0) {
+    pane->copy.search_input = true;
+    pane->copy.search_forward = true;
+    pane->copy.search_len = 0;
+    pane->copy.search_query[0] = '\0';
+    pane->copy.search_no_match = false;
+    mux->need_render = true;
+    return;
+  }
 
   if (mods == 0) {
     switch (sym) {
@@ -1108,6 +1407,11 @@ static void handle_copy_mode_key(Mux *mux, Pane *pane,
     case XKB_KEY_y:
     case XKB_KEY_Return:
       mux_copy_yank(mux);
+      return;
+    case XKB_KEY_n:
+      pane->copy.search_forward = true;
+      pane_run_search(pane, true, true);
+      mux->need_render = true;
       return;
     case XKB_KEY_h:
     case XKB_KEY_Left:
@@ -1144,6 +1448,11 @@ static void handle_copy_mode_key(Mux *mux, Pane *pane,
     default:
       return;
     }
+  } else if (mods == INPUT_MOD_SHIFT && (sym == XKB_KEY_N || sym == XKB_KEY_n)) {
+    pane->copy.search_forward = false;
+    pane_run_search(pane, false, true);
+    mux->need_render = true;
+    return;
   } else if (mods == INPUT_MOD_SHIFT && (sym == XKB_KEY_dollar || sym == XKB_KEY_4)) {
     pane->copy.cursor_col = pane->term_cols - 1;
   } else if (mods == INPUT_MOD_SHIFT && sym == XKB_KEY_G) {
@@ -1173,6 +1482,10 @@ void mux_handle_key(Mux *mux, const InputKeyEvent *ev) {
     return;
   }
 
+  if (pane->mouse_sel.active) {
+    pane->mouse_sel.active = false;
+    mux->need_render = true;
+  }
   if (pane->scroll_offset > 0) {
     pane->scroll_offset = 0;
     mux->layout_gen++;
@@ -1185,6 +1498,371 @@ void mux_handle_key(Mux *mux, const InputKeyEvent *ev) {
   }
 
   keymap_feed_vterm(pane->vt, pane->pty, ev);
+}
+
+typedef struct {
+  int work_x;
+  int work_y;
+  int cell_w;
+  int cell_h;
+  int px_x;
+  int px_y;
+  Pane *found;
+  int row;
+  int col;
+} PaneHitCtx;
+
+static void check_bell_cb_mux(LayoutNode *leaf, void *ud) {
+  bool *flag = ud;
+  Pane *p = leaf ? (Pane *)leaf->pane : NULL;
+  if (p && p->bell_flash)
+    *flag = true;
+}
+
+int mux_format_tab_label(const Tab *tab, size_t index, char *buf, size_t cap) {
+  if (!buf || cap == 0)
+    return 0;
+  bool has_bell = false;
+  if (tab && tab->root)
+    layout_foreach_leaf(tab->root, check_bell_cb_mux, &has_bell);
+  const Pane *tp = tab ? tab->active_pane : NULL;
+  int len = 0;
+  if (tp && tp->title[0] != '\0') {
+    len = snprintf(buf, cap, " %s%zu: %.18s ", has_bell ? "*" : "", index + 1,
+                   tp->title);
+  } else {
+    len = snprintf(buf, cap, " %s%zu ", has_bell ? "*" : "", index + 1);
+  }
+  return (len > 0) ? len : 0;
+}
+
+int mux_tab_at_pixel(const Mux *mux, int px_x, int px_y) {
+  if (!mux || mux->cell_w <= 0 || mux->cell_h <= 0 || mux->num_tabs == 0)
+    return -1;
+  TermMetrics tm = app_compute_metrics(mux->screen_w, mux->screen_h,
+                                       mux->cell_w, mux->cell_h, mux->cfg);
+  if (px_y < 0 || px_y >= tm.tabbar_h || px_x < 0)
+    return -1;
+
+  int click_col = px_x / mux->cell_w;
+  int tabbar_cols = (int)(mux->screen_w / (uint32_t)mux->cell_w);
+  int col = 0;
+  for (size_t t = 0; t < mux->num_tabs && col < tabbar_cols; t++) {
+    char label[48];
+    int len = mux_format_tab_label(mux->tabs[t], t, label, sizeof(label));
+    if (len <= 0)
+      continue;
+    int end_col = col + len;
+    if (end_col > tabbar_cols)
+      end_col = tabbar_cols;
+    if (click_col >= col && click_col < end_col)
+      return (int)t;
+    col = end_col + 1;
+  }
+  return -1;
+}
+
+static void pane_hit_cb(LayoutNode *leaf, void *ud) {
+  PaneHitCtx *ctx = ud;
+  if (ctx->found || !leaf || !leaf->pane)
+    return;
+  Pane *p = leaf->pane;
+  int x0 = ctx->work_x + p->start_col_px;
+  int y0 = ctx->work_y + p->start_row_px;
+  int x1 = x0 + p->term_cols * ctx->cell_w;
+  int y1 = y0 + p->term_rows * ctx->cell_h;
+  if (ctx->px_x >= x0 && ctx->px_x < x1 && ctx->px_y >= y0 && ctx->px_y < y1) {
+    ctx->found = p;
+    ctx->row = (ctx->px_y - y0) / ctx->cell_h;
+    ctx->col = (ctx->px_x - x0) / ctx->cell_w;
+  }
+}
+
+Pane *mux_pane_at_pixel(const Mux *mux, int px_x, int px_y, int *out_row,
+                        int *out_col) {
+  if (!mux || mux->cell_w <= 0 || mux->cell_h <= 0)
+    return NULL;
+  const Tab *tab = mux_active_tab(mux);
+  if (!tab || !tab->root)
+    return NULL;
+  TermMetrics tm = app_compute_metrics(mux->screen_w, mux->screen_h,
+                                       mux->cell_w, mux->cell_h, mux->cfg);
+  PaneHitCtx ctx = {
+      .work_x = tm.work_x,
+      .work_y = tm.work_y,
+      .cell_w = mux->cell_w,
+      .cell_h = mux->cell_h,
+      .px_x = px_x,
+      .px_y = px_y,
+      .found = NULL,
+      .row = 0,
+      .col = 0,
+  };
+  layout_foreach_leaf(tab->root, pane_hit_cb, &ctx);
+  if (ctx.found) {
+    if (out_row)
+      *out_row = ctx.row;
+    if (out_col)
+      *out_col = ctx.col;
+  }
+  return ctx.found;
+}
+
+static void pane_clamp_pixel_cell(const Mux *mux, const Pane *pane, int px_x,
+                                  int px_y, int *out_row, int *out_col) {
+  TermMetrics tm = app_compute_metrics(mux->screen_w, mux->screen_h,
+                                       mux->cell_w, mux->cell_h, mux->cfg);
+  int x0 = tm.work_x + pane->start_col_px;
+  int y0 = tm.work_y + pane->start_row_px;
+  int row = (px_y - y0) / mux->cell_h;
+  int col = (px_x - x0) / mux->cell_w;
+  if (px_y < y0)
+    row = 0;
+  else if (row >= pane->term_rows)
+    row = pane->term_rows - 1;
+  if (px_x < x0)
+    col = 0;
+  else if (col >= pane->term_cols)
+    col = pane->term_cols - 1;
+  if (row < 0)
+    row = 0;
+  if (col < 0)
+    col = 0;
+  *out_row = row;
+  *out_col = col;
+}
+
+static void clear_mouse_sel_cb(LayoutNode *leaf, void *ud) {
+  bool *changed = ud;
+  Pane *p = leaf ? (Pane *)leaf->pane : NULL;
+  if (p && p->mouse_sel.active) {
+    p->mouse_sel.active = false;
+    *changed = true;
+  }
+}
+
+static bool is_word_cp(uint32_t cp) {
+  if (cp <= 0x20U || cp == 0x7FU)
+    return false;
+  if (cp < 0x80U && strchr("()[]{}<>,;'\"`", (int)cp) != NULL)
+    return false;
+  return true;
+}
+
+static VTermModifier ptr_vterm_mods(uint32_t mods) {
+  VTermModifier vm = VTERM_MOD_NONE;
+  if (mods & INPUT_MOD_SHIFT)
+    vm = (VTermModifier)(vm | VTERM_MOD_SHIFT);
+  if (mods & INPUT_MOD_ALT)
+    vm = (VTermModifier)(vm | VTERM_MOD_ALT);
+  if (mods & INPUT_MOD_CTRL)
+    vm = (VTermModifier)(vm | VTERM_MOD_CTRL);
+  return vm;
+}
+
+static bool pane_captures_mouse(const Pane *pane, uint32_t mods) {
+  if (!pane || !pane->vt)
+    return false;
+  if (pane->copy.active || pane->scroll_offset > 0)
+    return false;
+  if (mods & INPUT_MOD_SHIFT)
+    return false;
+  return pane->mouse_mode > VTERM_PROP_MOUSE_NONE;
+}
+
+void mux_handle_pointer(Mux *mux, const InputPointerEvent *ev) {
+  if (!mux || !ev || (mux->cfg && !mux->cfg->mouse_enabled))
+    return;
+
+  Tab *tab = (mux->num_tabs > 0 && mux->active_tab < mux->num_tabs)
+                 ? mux->tabs[mux->active_tab]
+                 : NULL;
+  if (!tab)
+    return;
+
+  if (ev->kind == INPUT_PTR_HIDE)
+    return;
+
+  if (ev->kind == INPUT_PTR_BUTTON) {
+    if (!ev->pressed) {
+      if (mux->vterm_grab_pane && ev->button == mux->vterm_grab_btn) {
+        Pane *gp = mux->vterm_grab_pane;
+        mux->vterm_grab_pane = NULL;
+        mux->vterm_grab_btn = 0;
+        int r = 0, c = 0;
+        pane_clamp_pixel_cell(mux, gp, ev->x, ev->y, &r, &c);
+        if (gp->vt && gp->mouse_mode > VTERM_PROP_MOUSE_NONE) {
+          VTermModifier vm = ptr_vterm_mods(ev->mods);
+          vterm_mouse_move(gp->vt, r, c, vm);
+          vterm_mouse_button(gp->vt, ev->button, 0, vm);
+        }
+        return;
+      }
+
+      if (ev->button == INPUT_PTR_BTN_LEFT && mux->mouse_drag_pane) {
+        Pane *dp = mux->mouse_drag_pane;
+        mux->mouse_drag_pane = NULL;
+        if (dp->mouse_sel.active) {
+          int sl = 0, sc = 0, el = 0, ec = 0;
+          ordered_rect_bounds(dp->mouse_sel.anchor_line, dp->mouse_sel.anchor_col,
+                              dp->mouse_sel.end_line, dp->mouse_sel.end_col,
+                              &sl, &sc, &el, &ec);
+          yank_range_to_clipboard(mux, dp, sl, sc, el, ec);
+          mux->need_render = true;
+        }
+      }
+      return;
+    }
+
+    /* Button press */
+    if (ev->button == INPUT_PTR_BTN_LEFT) {
+      int hit_tab = mux_tab_at_pixel(mux, ev->x, ev->y);
+      if (hit_tab >= 0) {
+        mux_select_tab(mux, (size_t)hit_tab);
+        return;
+      }
+    }
+
+    int row = 0, col = 0;
+    Pane *hit = mux_pane_at_pixel(mux, ev->x, ev->y, &row, &col);
+    if (!hit)
+      return;
+
+    if (hit != tab->active_pane) {
+      tab->active_pane = hit;
+      mux->layout_gen++;
+      mux->need_render = true;
+    }
+
+    if (pane_captures_mouse(hit, ev->mods)) {
+      bool sel_changed = false;
+      layout_foreach_leaf(tab->root, clear_mouse_sel_cb, &sel_changed);
+      if (sel_changed)
+        mux->need_render = true;
+      mux->vterm_grab_pane = hit;
+      mux->vterm_grab_btn = ev->button;
+      VTermModifier vm = ptr_vterm_mods(ev->mods);
+      vterm_mouse_move(hit->vt, row, col, vm);
+      vterm_mouse_button(hit->vt, ev->button, 1, vm);
+      return;
+    }
+
+    if (ev->button == INPUT_PTR_BTN_LEFT) {
+      bool sel_changed = false;
+      layout_foreach_leaf(tab->root, clear_mouse_sel_cb, &sel_changed);
+      int logical_line = row - (int)hit->scroll_offset;
+      if (ev->click_count >= 2) {
+        int ws = col, we = col;
+        VTermScreenCell ccell;
+        if (pane_get_logical_cell(hit, logical_line, col, &ccell) == 0 &&
+            is_word_cp(ccell.chars[0])) {
+          while (ws > 0) {
+            VTermScreenCell lc;
+            if (pane_get_logical_cell(hit, logical_line, ws - 1, &lc) < 0 ||
+                (lc.width > 0 && !is_word_cp(lc.chars[0])))
+              break;
+            ws--;
+          }
+          while (we + 1 < hit->term_cols) {
+            VTermScreenCell rc;
+            if (pane_get_logical_cell(hit, logical_line, we + 1, &rc) < 0 ||
+                (rc.width > 0 && !is_word_cp(rc.chars[0])))
+              break;
+            we++;
+          }
+        }
+        hit->mouse_sel.active = true;
+        hit->mouse_sel.anchor_line = logical_line;
+        hit->mouse_sel.anchor_col = ws;
+        hit->mouse_sel.end_line = logical_line;
+        hit->mouse_sel.end_col = we;
+        yank_range_to_clipboard(mux, hit, logical_line, ws, logical_line, we);
+      } else {
+        hit->mouse_sel.active = false;
+        hit->mouse_sel.anchor_line = logical_line;
+        hit->mouse_sel.anchor_col = col;
+        hit->mouse_sel.end_line = logical_line;
+        hit->mouse_sel.end_col = col;
+      }
+      mux->mouse_drag_pane = hit;
+      mux->need_render = true;
+      return;
+    }
+
+    if (ev->button == INPUT_PTR_BTN_MIDDLE) {
+      mux_paste(mux);
+      return;
+    }
+    return;
+  }
+
+  if (ev->kind == INPUT_PTR_MOVE) {
+    if (mux->vterm_grab_pane) {
+      Pane *gp = mux->vterm_grab_pane;
+      int r = 0, c = 0;
+      pane_clamp_pixel_cell(mux, gp, ev->x, ev->y, &r, &c);
+      if (gp->vt && gp->mouse_mode >= VTERM_PROP_MOUSE_DRAG)
+        vterm_mouse_move(gp->vt, r, c, ptr_vterm_mods(ev->mods));
+      return;
+    }
+
+    if (mux->mouse_drag_pane &&
+        (ev->buttons_mask & (1U << INPUT_PTR_BTN_LEFT))) {
+      Pane *dp = mux->mouse_drag_pane;
+      int r = 0, c = 0;
+      pane_clamp_pixel_cell(mux, dp, ev->x, ev->y, &r, &c);
+      int logical_line = r - (int)dp->scroll_offset;
+      if (logical_line != dp->mouse_sel.anchor_line ||
+          c != dp->mouse_sel.anchor_col) {
+        dp->mouse_sel.active = true;
+      }
+      if (dp->mouse_sel.end_line != logical_line ||
+          dp->mouse_sel.end_col != c) {
+        dp->mouse_sel.end_line = logical_line;
+        dp->mouse_sel.end_col = c;
+        mux->need_render = true;
+      }
+      return;
+    }
+
+    int row = 0, col = 0;
+    Pane *hit = mux_pane_at_pixel(mux, ev->x, ev->y, &row, &col);
+    if (hit && pane_captures_mouse(hit, ev->mods) &&
+        (hit->mouse_mode >= VTERM_PROP_MOUSE_MOVE ||
+         (hit->mouse_mode >= VTERM_PROP_MOUSE_DRAG && ev->buttons_mask != 0))) {
+      vterm_mouse_move(hit->vt, row, col, ptr_vterm_mods(ev->mods));
+    }
+    return;
+  }
+
+  if (ev->kind == INPUT_PTR_WHEEL && ev->wheel_steps != 0) {
+    int row = 0, col = 0;
+    Pane *target = mux_pane_at_pixel(mux, ev->x, ev->y, &row, &col);
+    if (!target)
+      target = mux_active_pane(mux);
+    if (!target)
+      return;
+
+    if (pane_captures_mouse(target, ev->mods)) {
+      int btn = (ev->wheel_steps > 0) ? 4 : 5;
+      int count = (ev->wheel_steps > 0) ? ev->wheel_steps : -ev->wheel_steps;
+      VTermModifier vm = ptr_vterm_mods(ev->mods);
+      vterm_mouse_move(target->vt, row, col, vm);
+      for (int i = 0; i < count; i++)
+        vterm_mouse_button(target->vt, btn, 1, vm);
+      return;
+    }
+
+    int mult = (mux->cfg && mux->cfg->mouse_scroll_lines > 0)
+                   ? mux->cfg->mouse_scroll_lines
+                   : 3;
+    int delta =
+        ((ev->wheel_steps > 0) ? ev->wheel_steps : -ev->wheel_steps) * mult;
+    if (ev->wheel_steps > 0)
+      scroll_pane_up(mux, target, delta);
+    else
+      scroll_pane_down(mux, target, delta);
+  }
 }
 
 typedef struct {

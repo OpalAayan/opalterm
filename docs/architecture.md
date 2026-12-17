@@ -11,10 +11,10 @@
 | Config & Logging | `src/core/config.{h,c}`, `src/core/log.{h,c}` | Hardened INI loader (`O_NOFOLLOW`), dirfd-scoped logger |
 | Containers | `src/core/ring.{h,c}`, `src/core/lru.{h,c}` | Bounded PTY write ring, O(1) SplitMix64 + doubly-linked LRU glyph cache |
 | System / Seat | `src/sys/seat.{h,c}`, `src/sys/pty.{h,c}`, `src/sys/udev_mon.{h,c}` | `libseat` FD broker + VT `KD_GRAPHICS`/`K_OFF`, `openpty` child spawn, udev input+DRM monitor |
-| Input | `src/input/input.{h,c}`, `src/input/keymap.{h,c}` | Evdev key events + `timerfd` key repeat, `xkbcommon` state, shortcuts + VTerm translation |
-| Video / DRM | `src/video/drm.{h,c}` | Double-buffered `XRGB8888` dumb buffers, Atomic KMS (`FB_DAMAGE_CLIPS`) / legacy fallback, hotplug `drm_reprobe`, DPMS |
-| Font & Render | `src/video/font.{h,c}`, `src/video/render.{h,c}` | Fontconfig styles + fallbacks, FreeType rasterizer, 2-frame dirty-cell diffing + SWAR alpha blend |
-| Multiplexer | `src/mux/mux.{h,c}`, `src/mux/layout.{h,c}`, `src/mux/scrollback.{h,c}` | Dynamic tabs, binary split trees, full `libvterm` callbacks, circular scrollback, copy mode |
+| Input | `src/input/input.{h,c}`, `src/input/keymap.{h,c}` | Evdev keyboards & pointers/tablets (`REL_WHEEL_HI_RES`, `ABS_X/Y`, double-click, 15s hide), `timerfd` key repeat, `xkbcommon`, configurable `[keybindings]` table + VTerm translation |
+| Video / DRM | `src/video/drm.{h,c}` | Double-buffered `XRGB8888` dumb buffers, Atomic KMS (`FB_DAMAGE_CLIPS`) / legacy fallback, `DRM_CAP_CURSOR_*` HW cursor plane, hotplug `drm_reprobe`, DPMS |
+| Font & Render | `src/video/font.{h,c}`, `src/video/render.{h,c}` | Fontconfig styles + fallbacks, FreeType rasterizer, 2-frame dirty-cell diffing + SWAR alpha blend, scrollbar thumb, SW cursor fallback |
+| Multiplexer | `src/mux/mux.{h,c}`, `src/mux/layout.{h,c}`, `src/mux/scrollback.{h,c}` | Dynamic tabs, binary split trees, full `libvterm` callbacks, circular scrollback, copy mode + `/` search, pointer hit-testing & selection/mouse routing |
 | IPC | `src/ipc/ipc.{h,c}` | Per-user Unix socket server/client (`SO_PEERCRED`) + `--run-gui` lease lifecycle |
 
 ## Rendering & Vsync Pipeline

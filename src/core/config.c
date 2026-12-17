@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -119,12 +120,31 @@ static bool parse_uint_range(const char *val, unsigned long min_v,
   return true;
 }
 
+static bool parse_bool_val(const char *val, bool *out) {
+  if (!val || !out)
+    return false;
+  if (strcasecmp(val, "true") == 0 || strcasecmp(val, "yes") == 0 ||
+      strcasecmp(val, "on") == 0 || strcmp(val, "1") == 0) {
+    *out = true;
+    return true;
+  }
+  if (strcasecmp(val, "false") == 0 || strcasecmp(val, "no") == 0 ||
+      strcasecmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
 static void apply_kv(AppConfig *cfg, const char *section, const char *key,
                      char *val, int line_no) {
   bool sec_empty = (section[0] == '\0');
   bool sec_font = (strcmp(section, "font") == 0);
   bool sec_term = (strcmp(section, "terminal") == 0);
   bool sec_colors = (strcmp(section, "colors") == 0);
+  bool sec_mouse = (strcmp(section, "mouse") == 0);
+  bool sec_keys =
+      (strcmp(section, "keybindings") == 0 || strcmp(section, "keys") == 0);
 
   if ((sec_font && strcmp(key, "family") == 0) ||
       ((sec_font || sec_empty) && strcmp(key, "font_family") == 0)) {
@@ -230,6 +250,55 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
                  key);
       return;
     }
+  }
+
+  if (sec_mouse) {
+    if (strcmp(key, "enabled") == 0 || strcmp(key, "mouse_enabled") == 0) {
+      strip_quotes(val);
+      bool b = false;
+      if (parse_bool_val(val, &b))
+        cfg->mouse_enabled = b;
+      else
+        LOG_WARN("config line %d: invalid boolean '%s' for %s\n", line_no, val,
+                 key);
+      return;
+    }
+    if (strcmp(key, "natural_scrolling") == 0 ||
+        strcmp(key, "natural_scroll") == 0) {
+      strip_quotes(val);
+      bool b = false;
+      if (parse_bool_val(val, &b))
+        cfg->natural_scrolling = b;
+      else
+        LOG_WARN("config line %d: invalid boolean '%s' for %s\n", line_no, val,
+                 key);
+      return;
+    }
+    if (strcmp(key, "scroll_lines") == 0 ||
+        strcmp(key, "mouse_scroll_lines") == 0) {
+      unsigned long v = 0;
+      if (parse_uint_range(val, 1UL, 20UL, &v))
+        cfg->mouse_scroll_lines = (int)v;
+      else
+        LOG_WARN("config line %d: invalid scroll_lines '%s'\n", line_no, val);
+      return;
+    }
+  }
+
+  if (sec_keys) {
+    KeyAction action = KEY_ACTION_NONE;
+    int param = 0;
+    if (!keymap_action_from_name(key, &action, &param)) {
+      LOG_WARN("config line %d: unknown keybinding action '%s'\n", line_no,
+               key);
+      return;
+    }
+    strip_quotes(val);
+    if (keymap_table_override(&cfg->keybinds, action, param, val) < 0) {
+      LOG_WARN("config line %d: invalid keybinding '%s' for %s\n", line_no, val,
+               key);
+    }
+    return;
   }
 
   LOG_WARN("config line %d: unknown setting [%s] %s\n", line_no, section, key);

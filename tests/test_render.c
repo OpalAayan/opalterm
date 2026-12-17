@@ -132,6 +132,72 @@ int main(void) {
          0);
   assert(n_dmg == 1 && dmg[0].x2 == (int32_t)fb_w &&
          dmg[0].y2 == (int32_t)fb_h);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
+  /* Scrollbar thumb rendering when scroll_offset > 0 and cleanup on return. */
+  pane = mux_active_pane(mux);
+  vterm_input_write(pane->vt, "\x1b[2J\x1b[H", 7);
+  for (int i = 0; i < 40; i++)
+    vterm_input_write(pane->vt, "scrollback test line\r\n", 22);
+  vterm_screen_flush_damage(pane->vtscreen);
+  assert(mux_scroll_up(mux, 5) == 0);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
+  TermMetrics tm_sb =
+      app_compute_metrics(fb_w, fb_h, fs.cell_w, fs.cell_h, &cfg);
+  int sb_px = tm_sb.work_x + pane->start_col_px + pane->term_cols * fs.cell_w - 2;
+  int sb_py_start = tm_sb.work_y + pane->start_row_px;
+  int sb_py_end = sb_py_start + pane->term_rows * fs.cell_h;
+  bool found_thumb = false;
+  for (int y = sb_py_start; y < sb_py_end; y++) {
+    if (buf[0][(size_t)y * stride_px + (size_t)sb_px] == cfg.tabbar_active) {
+      found_thumb = true;
+      break;
+    }
+  }
+  assert(found_thumb);
+
+  assert(mux_scroll_bottom(mux) == 0);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
+  /* Software I-beam pointer draw -> move -> hide leaves zero ghost pixels. */
+  uint32_t saved_at_120 = buf[0][(size_t)120 * stride_px + 120U];
+  render_set_sw_pointer(r, true, 120, 120);
+  assert(render_has_dirty(r));
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(n_dmg > 0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  assert(buf[0][(size_t)120 * stride_px + 120U] == 0x00ECEFF4U);
+
+  render_set_sw_pointer(r, true, 300, 200);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  assert(buf[0][(size_t)120 * stride_px + 120U] == saved_at_120);
+  assert(buf[0][(size_t)200 * stride_px + 300U] == 0x00ECEFF4U);
+
+  render_set_sw_pointer(r, false, 0, 0);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
 
   render_destroy(r);
   mux_destroy(mux);

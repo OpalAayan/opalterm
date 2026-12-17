@@ -33,3 +33,56 @@ tabbar_fg        = #D8DEE9
 tabbar_active    = #88C0D0
 tabbar_active_bg = #3B4252
 border_color     = #434C5E
+
+[mouse]
+# Enable evdev mouse / touchpad / VM-tablet pointer input
+enabled           = true
+# Flip scroll wheel direction
+natural_scrolling = false
+# Scrollback lines per wheel detent [1, 20]
+scroll_lines      = 3
+
+[keybindings]
+# Customize any shortcut (comma-separated combos allowed, or "none" to unbind).
+# Overriding an action replaces its compiled default for that action.
+# Common overrides (e.g. if you prefer Ctrl+T / Ctrl+L / Ctrl+R):
+# new_tab          = ctrl+t
+# split_v          = ctrl+l
+# split_h          = ctrl+r
+#
+# Full action list with compiled defaults:
+# new_tab          = ctrl+shift+t
+# close_pane       = ctrl+shift+w
+# next_tab         = ctrl+shift+page_down, ctrl+tab, ctrl+page_down
+# prev_tab         = ctrl+shift+page_up, ctrl+shift+tab, ctrl+page_up
+# split_v          = ctrl+shift+bar, ctrl+shift+backslash
+# split_h          = ctrl+shift+s, ctrl+shift+quotedbl
+# focus_left       = ctrl+shift+left
+# focus_right      = ctrl+shift+right
+# focus_up         = ctrl+shift+up
+# focus_down       = ctrl+shift+down
+# resize_left      = alt+shift+left
+# resize_right     = alt+shift+right
+# resize_up        = alt+shift+up
+# resize_down      = alt+shift+down
+# zoom_in          = ctrl+shift+plus, ctrl+equal, ctrl+plus, ctrl+kp_add
+# zoom_out         = ctrl+minus, ctrl+kp_subtract
+# zoom_reset       = ctrl+0, ctrl+kp_0
+# scroll_up        = shift+page_up
+# scroll_down      = shift+page_down
+# scroll_line_up   = shift+up
+# scroll_line_down = shift+down
+# scroll_top       = shift+home
+# scroll_bottom    = shift+end
+# copy_mode        = ctrl+shift+space, ctrl+shift+x
+# copy_yank        = ctrl+shift+c
+# paste            = ctrl+shift+v
+# tab_1            = alt+1
+# tab_2            = alt+2
+# tab_3            = alt+3
+# tab_4            = alt+4
+# tab_5            = alt+5
+# tab_6            = alt+6
+# tab_7            = alt+7
+# tab_8            = alt+8
+# tab_9            = alt+9

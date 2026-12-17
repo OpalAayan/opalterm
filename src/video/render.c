@@ -39,6 +39,14 @@ struct Renderer {
   uint8_t needs_full_bg; /* 2 = clear full FB & margins on both double bufs */
   uint8_t tabbar_bg_dirty;
   uint64_t last_layout_gen;
+
+  bool sw_ptr_visible;
+  int sw_ptr_x;
+  int sw_ptr_y;
+  bool sw_ptr_drawn_valid[2];
+  RenderRect sw_ptr_drawn_rect[2];
+  uint8_t sw_ptr_parity;
+  uint8_t sw_ptr_dirty;
 };
 
 static inline bool cell_equal(const CachedCell *a, const CachedCell *b) {
@@ -102,6 +110,9 @@ static int alloc_grids(Renderer *r, uint32_t fb_w, uint32_t fb_h,
   r->cell_h = fs->cell_h;
   r->tabbar_cols = tcols;
   r->metrics = tm;
+  r->sw_ptr_drawn_valid[0] = false;
+  r->sw_ptr_drawn_valid[1] = false;
+  r->sw_ptr_parity = 0;
   render_invalidate(r);
   return 0;
 }
@@ -145,6 +156,8 @@ void render_invalidate(Renderer *r) {
   r->needs_full_bg = 2;
   r->tabbar_bg_dirty = 2;
   r->last_layout_gen = 0;
+  if (r->sw_ptr_visible)
+    r->sw_ptr_dirty = 2;
   if (r->tabbar) {
     for (int c = 0; c < r->tabbar_cols; c++)
       r->tabbar[c].dirty = 2;
@@ -165,7 +178,7 @@ void render_clear_cache(Renderer *r) {
 bool render_has_dirty(const Renderer *r) {
   if (!r)
     return false;
-  if (r->needs_full_bg > 0 || r->tabbar_bg_dirty > 0)
+  if (r->needs_full_bg > 0 || r->tabbar_bg_dirty > 0 || r->sw_ptr_dirty > 0)
     return true;
   if (r->tabbar) {
     for (int c = 0; c < r->tabbar_cols; c++) {
@@ -365,12 +378,24 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
   size_t active_idx = mux_active_tab_index(mux);
   const Pane *apane = mux_active_pane(mux);
 
-  char badge[32];
+  char badge[96];
   badge[0] = '\0';
   int badge_len = 0;
   if (apane && apane->copy.active) {
-    badge_len = snprintf(badge, sizeof(badge),
-                         apane->copy.selecting ? " COPY SEL " : " COPY ");
+    if (apane->copy.search_input) {
+      badge_len = snprintf(badge, sizeof(badge), " /%s_ ",
+                           apane->copy.search_query);
+    } else if (apane->copy.search_no_match) {
+      badge_len = snprintf(badge, sizeof(badge), " [no match: %.20s] ",
+                           apane->copy.search_query);
+    } else if (apane->copy.search_len > 0) {
+      badge_len = snprintf(badge, sizeof(badge), " /%.24s (%s) ",
+                           apane->copy.search_query,
+                           apane->copy.selecting ? "SEL" : "COPY");
+    } else {
+      badge_len = snprintf(badge, sizeof(badge),
+                           apane->copy.selecting ? " COPY SEL " : " COPY ");
+    }
   } else if (apane && apane->scroll_offset > 0) {
     badge_len = snprintf(badge, sizeof(badge), " SCROLL +%zu ",
                          apane->scroll_offset);
@@ -384,21 +409,13 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
   for (size_t t = 0; t < n_tabs && col < tab_cols_limit; t++) {
     bool is_act = (t == active_idx);
     const Tab *tab = mux_get_tab(mux, t);
-    const Pane *tp = tab ? tab->active_pane : NULL;
     bool has_bell = false;
     if (tab && tab->root)
       layout_foreach_leaf(tab->root, check_bell_cb, &has_bell);
 
     char label[48];
-    int len = 0;
-    if (tp && tp->title[0] != '\0') {
-      len = snprintf(label, sizeof(label), " %s%zu: %.18s ",
-                     has_bell ? "*" : "", t + 1, tp->title);
-    } else {
-      len = snprintf(label, sizeof(label), " %s%zu ", has_bell ? "*" : "",
-                     t + 1);
-    }
-    if (len < 0)
+    int len = mux_format_tab_label(tab, t, label, sizeof(label));
+    if (len <= 0)
       continue;
 
     uint32_t fg = is_act ? 0x00ECEFF4U : cfg->tabbar_fg;
@@ -513,6 +530,9 @@ typedef struct {
   uint32_t stride_px;
   const FontState *fs;
   const AppConfig *cfg;
+  RenderRect *out_damage;
+  size_t max_damage;
+  size_t *n_damage;
 } SplitDrawCtx;
 
 static void draw_split_divider_cb(const LayoutNode *split, void *ud) {
@@ -539,6 +559,152 @@ static void draw_split_divider_cb(const LayoutNode *split, void *ud) {
     fill_solid_rect(ctx->fb, ctx->stride_px, (int)r->fb_w, (int)r->fb_h, x1,
                     div_y - 1, x2, div_y + 1, cfg->border_color);
   }
+}
+
+static void draw_pane_scrollbar_cb(LayoutNode *leaf, void *ud) {
+  const SplitDrawCtx *ctx = ud;
+  const Renderer *r = ctx->r;
+  const FontState *fs = ctx->fs;
+  const AppConfig *cfg = ctx->cfg;
+  const Pane *pane = leaf ? leaf->pane : NULL;
+  if (!pane || pane->scroll_offset == 0)
+    return;
+
+  size_t sb = scrollback_count(pane->scrollback);
+  if (sb == 0)
+    return;
+
+  int x2 = r->metrics.work_x + pane->start_col_px + pane->term_cols * fs->cell_w;
+  int x1 = x2 - 4;
+  int y1 = r->metrics.work_y + pane->start_row_px;
+  int y2 = y1 + pane->term_rows * fs->cell_h;
+  int track_h = y2 - y1;
+  if (track_h <= 0 || x1 < 0)
+    return;
+
+  fill_solid_rect(ctx->fb, ctx->stride_px, (int)r->fb_w, (int)r->fb_h, x1, y1,
+                  x2 - 1, y2, cfg->border_color);
+
+  size_t total = sb + (size_t)pane->term_rows;
+  int thumb_h = (int)(((size_t)pane->term_rows * (size_t)track_h) / total);
+  if (thumb_h < 12)
+    thumb_h = 12;
+  if (thumb_h > track_h)
+    thumb_h = track_h;
+
+  int avail = track_h - thumb_h;
+  size_t off = pane->scroll_offset <= sb ? pane->scroll_offset : sb;
+  int thumb_y1 = y1 + (int)(((size_t)avail * (sb - off)) / sb);
+  int thumb_y2 = thumb_y1 + thumb_h;
+
+  fill_solid_rect(ctx->fb, ctx->stride_px, (int)r->fb_w, (int)r->fb_h, x1,
+                  thumb_y1, x2 - 1, thumb_y2, cfg->tabbar_active);
+  emit_damage(ctx->out_damage, ctx->max_damage, ctx->n_damage,
+              (RenderRect){x1, y1, x2 - 1, y2});
+}
+
+static void mark_rect_cells_dirty(Renderer *r, const FontState *fs,
+                                  RenderRect rc) {
+  if (rc.x2 <= rc.x1 || rc.y2 <= rc.y1)
+    return;
+  if (rc.y1 < r->metrics.tabbar_h) {
+    r->tabbar_bg_dirty = 2;
+    int c1 = rc.x1 / fs->cell_w;
+    int c2 = (rc.x2 - 1) / fs->cell_w;
+    if (c1 < 0)
+      c1 = 0;
+    if (c2 >= r->tabbar_cols)
+      c2 = r->tabbar_cols - 1;
+    for (int c = c1; c <= c2; c++)
+      r->tabbar[c].dirty = 2;
+  }
+  int gcols = r->metrics.grid_cols;
+  int grows = r->metrics.grid_rows;
+  int gx1 = (rc.x1 - r->metrics.work_x) / fs->cell_w;
+  int gx2 = (rc.x2 - 1 - r->metrics.work_x) / fs->cell_w;
+  int gy1 = (rc.y1 - r->metrics.work_y) / fs->cell_h;
+  int gy2 = (rc.y2 - 1 - r->metrics.work_y) / fs->cell_h;
+  if (gx1 < 0)
+    gx1 = 0;
+  if (gy1 < 0)
+    gy1 = 0;
+  if (gx2 >= gcols)
+    gx2 = gcols - 1;
+  if (gy2 >= grows)
+    gy2 = grows - 1;
+  for (int gy = gy1; gy <= gy2; gy++) {
+    for (int gx = gx1; gx <= gx2; gx++)
+      r->cells[(size_t)gy * (size_t)gcols + (size_t)gx].dirty = 2;
+  }
+  if (rc.x1 < r->metrics.work_x ||
+      rc.x2 > r->metrics.work_x + gcols * fs->cell_w ||
+      (rc.y1 < r->metrics.work_y && rc.y2 > r->metrics.tabbar_h) ||
+      rc.y2 > r->metrics.work_y + grows * fs->cell_h) {
+    if (r->needs_full_bg < 2)
+      r->needs_full_bg = 2;
+  }
+}
+
+static void draw_sw_ibeam(uint32_t *fb, uint32_t stride_px, int fb_w, int fb_h,
+                          int cx, int cy, RenderRect *out_rect) {
+  static const char *glyph[19] = {
+      "ooooooooo",
+      "oWWWWWWWo",
+      "oooWWoooo",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "  oWWo   ",
+      "oooWWoooo",
+      "oWWWWWWWo",
+      "ooooooooo",
+  };
+  int x0 = cx - 4;
+  int y0 = cy - 9;
+  for (int ry = 0; ry < 19; ry++) {
+    int py = y0 + ry;
+    if (py < 0 || py >= fb_h)
+      continue;
+    uint32_t *row = fb + (size_t)py * stride_px;
+    for (int rx = 0; rx < 9; rx++) {
+      int px = x0 + rx;
+      if (px < 0 || px >= fb_w)
+        continue;
+      char c = glyph[ry][rx];
+      if (c == 'o')
+        row[px] = 0x001E222AU;
+      else if (c == 'W')
+        row[px] = 0x00ECEFF4U;
+    }
+  }
+  if (out_rect) {
+    out_rect->x1 = x0 < 0 ? 0 : x0;
+    out_rect->y1 = y0 < 0 ? 0 : y0;
+    out_rect->x2 = (x0 + 9 > fb_w) ? fb_w : (x0 + 9);
+    out_rect->y2 = (y0 + 19 > fb_h) ? fb_h : (y0 + 19);
+  }
+}
+
+void render_set_sw_pointer(Renderer *r, bool visible, int x, int y) {
+  if (!r)
+    return;
+  if (r->sw_ptr_visible == visible &&
+      (!visible || (r->sw_ptr_x == x && r->sw_ptr_y == y))) {
+    return;
+  }
+  r->sw_ptr_visible = visible;
+  r->sw_ptr_x = x;
+  r->sw_ptr_y = y;
+  r->sw_ptr_dirty = 2;
 }
 
 typedef struct {
@@ -605,7 +771,7 @@ static void update_leaf_cells_cb(LayoutNode *leaf, void *ud) {
       if (vcell.attrs.conceal)
         fg = bg;
 
-      bool selected = pane_copy_cell_selected(pane, logical_line, col);
+      bool selected = pane_cell_selected(pane, logical_line, col);
       if (selected) {
         fg = cfg->selection_fg;
         bg = cfg->selection_bg;
@@ -689,6 +855,23 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     int rc = render_resize(r, r->fb_w, r->fb_h, fs, cfg);
     if (rc < 0)
       return rc;
+  }
+
+  if (r->sw_ptr_dirty > 0) {
+    for (int i = 0; i < 2; i++) {
+      if (r->sw_ptr_drawn_valid[i])
+        mark_rect_cells_dirty(r, fs, r->sw_ptr_drawn_rect[i]);
+    }
+    if (r->sw_ptr_visible) {
+      RenderRect cur_rc = {
+          .x1 = r->sw_ptr_x - 4,
+          .y1 = r->sw_ptr_y - 9,
+          .x2 = r->sw_ptr_x + 5,
+          .y2 = r->sw_ptr_y + 10,
+      };
+      mark_rect_cells_dirty(r, fs, cur_rc);
+    }
+    r->sw_ptr_dirty--;
   }
 
   bool full_bg_this_frame = false;
@@ -797,9 +980,25 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
         .stride_px = stride_px,
         .fs = fs,
         .cfg = cfg,
+        .out_damage = out_damage,
+        .max_damage = max_damage,
+        .n_damage = &n_damage,
     };
     layout_foreach_split(tab->root, draw_split_divider_cb, &dctx);
+    layout_foreach_leaf(tab->root, draw_pane_scrollbar_cb, &dctx);
   }
+
+  if (r->sw_ptr_visible) {
+    RenderRect cur_rc = {0};
+    draw_sw_ibeam(fb, stride_px, (int)r->fb_w, (int)r->fb_h, r->sw_ptr_x,
+                  r->sw_ptr_y, &cur_rc);
+    r->sw_ptr_drawn_rect[r->sw_ptr_parity] = cur_rc;
+    r->sw_ptr_drawn_valid[r->sw_ptr_parity] = true;
+    emit_damage(out_damage, max_damage, &n_damage, cur_rc);
+  } else {
+    r->sw_ptr_drawn_valid[r->sw_ptr_parity] = false;
+  }
+  r->sw_ptr_parity ^= 1U;
 
   if (full_bg_this_frame && out_damage && max_damage > 0) {
     out_damage[0] = (RenderRect){0, 0, (int32_t)r->fb_w, (int32_t)r->fb_h};

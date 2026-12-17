@@ -66,6 +66,14 @@ Run each scenario inside the live `opalterm` session:
 7. **Idle DPMS Blanking**:
    Set `dpms_timeout = 10` in `~/.config/opalterm/config`, leave idle for 10 seconds to observe DPMS power-off, then press any key (e.g. `Shift` or `Enter`) to confirm the display wakes cleanly and the wake keypress is swallowed safely.
 
+8. **Mouse / Pointer, Wheel Scrollback, Search & Custom `[keybindings]`**:
+   - Move mouse / VM tablet and confirm smooth I-beam cursor (plus auto-hide on keypress or after 15s idle).
+   - Run `seq 1 200`, scroll up/down with the mouse wheel, `Shift+Up`/`Shift+Down`, and `Shift+Home`/`Shift+End`, confirming the 3px Nord Frost scrollbar thumb moves accurately without tearing.
+   - Drag-select or double-click a word, then middle-click or `Ctrl+Shift+V` to paste; click tabs in the header bar or use `Alt+1..9` to switch tabs, and click split panes to focus or hover-scroll an unfocused split.
+   - Open `nvim` with `:set mouse=a` and confirm clicks/scroll reach Neovim while `Shift+wheel` forces local scrollback.
+   - Enter copy mode (`Ctrl+Shift+Space`), press `/`, type a search string, press `Enter`, and cycle matches with `n` / `Shift+N`.
+   - Test `[keybindings]` overrides (e.g. `new_tab = ctrl+t`, `split_v = ctrl+l`) in `~/.config/opalterm/config`.
+
 ## 4. Inspect Runtime Logs
 
 ```sh

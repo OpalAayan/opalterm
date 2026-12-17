@@ -26,7 +26,20 @@ typedef struct {
   int cursor_col;
   int anchor_line;
   int anchor_col;
+  bool search_input;
+  bool search_forward;
+  char search_query[64];
+  size_t search_len;
+  bool search_no_match;
 } PaneCopyMode;
+
+typedef struct {
+  bool active;
+  int anchor_line;
+  int anchor_col;
+  int end_line;
+  int end_col;
+} PaneMouseSel;
 
 struct Pane {
   Pty *pty;
@@ -57,6 +70,7 @@ struct Pane {
 
   size_t scroll_offset;
   PaneCopyMode copy;
+  PaneMouseSel mouse_sel;
   bool vt_dirty;
 
   Tab *tab;
@@ -79,6 +93,7 @@ void mux_destroy(Mux *mux);
 int mux_new_tab(Mux *mux);
 int mux_next_tab(Mux *mux);
 int mux_prev_tab(Mux *mux);
+int mux_select_tab(Mux *mux, size_t index);
 int mux_split_v(Mux *mux);
 int mux_split_h(Mux *mux);
 int mux_focus_dir(Mux *mux, MuxDir dir);
@@ -89,6 +104,8 @@ int mux_resize(Mux *mux, uint32_t screen_w, uint32_t screen_h, int cell_w,
 
 int mux_scroll_up(Mux *mux, int lines);
 int mux_scroll_down(Mux *mux, int lines);
+int mux_scroll_top(Mux *mux);
+int mux_scroll_bottom(Mux *mux);
 int mux_enter_copy_mode(Mux *mux);
 void mux_exit_copy_mode(Mux *mux);
 bool mux_in_copy_mode(const Mux *mux);
@@ -99,6 +116,7 @@ int mux_set_clipboard(Mux *mux, const char *utf8, size_t len);
 
 int mux_feed_input(Mux *mux, const char *data, size_t len);
 void mux_handle_key(Mux *mux, const InputKeyEvent *ev);
+void mux_handle_pointer(Mux *mux, const InputPointerEvent *ev);
 void mux_handle_child_exit(Mux *mux, pid_t pid, int wait_status);
 
 size_t mux_tab_count(const Mux *mux);
@@ -108,10 +126,15 @@ const Tab *mux_get_tab(const Mux *mux, size_t index);
 Pane *mux_active_pane(const Mux *mux);
 size_t tab_pane_count(const Tab *tab);
 uint64_t mux_layout_generation(const Mux *mux);
+int mux_format_tab_label(const Tab *tab, size_t index, char *buf, size_t cap);
+Pane *mux_pane_at_pixel(const Mux *mux, int px_x, int px_y, int *out_row,
+                        int *out_col);
+int mux_tab_at_pixel(const Mux *mux, int px_x, int px_y);
 
 int pane_get_logical_cell(const Pane *pane, int logical_line, int col,
                           VTermScreenCell *out_cell);
 bool pane_copy_cell_selected(const Pane *pane, int logical_line, int col);
+bool pane_cell_selected(const Pane *pane, int logical_line, int col);
 
 bool mux_needs_render(const Mux *mux);
 void mux_clear_render_flag(Mux *mux);

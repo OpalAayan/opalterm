@@ -62,6 +62,33 @@ int main(void) {
   assert(cfg.tabbar_active == 0x007aa2f7U);
   assert(cfg.border_color == 0x00565f89U);
 
+  /* [mouse] and [keybindings] parsing + clamping */
+  f = fopen(cfg_path, "w");
+  assert(f != NULL);
+  fprintf(f,
+          "[mouse]\n"
+          "enabled = false\n"
+          "natural_scrolling = yes\n"
+          "scroll_lines = 99\n"
+          "[keybindings]\n"
+          "new_tab = ctrl+t\n"
+          "split_v = ctrl+l\n"
+          "paste = none\n");
+  fclose(f);
+  cfg = app_config_defaults();
+  assert(config_load_file(&cfg, cfg_path) == 0);
+  assert(!cfg.mouse_enabled);
+  assert(cfg.natural_scrolling);
+  assert(cfg.mouse_scroll_lines == 20);
+  int param = 0;
+  InputKeyEvent kev = {.keysym = XKB_KEY_t, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_table(&cfg.keybinds, &kev, &param) == KEY_ACTION_NEW_TAB);
+  kev = (InputKeyEvent){.keysym = XKB_KEY_l, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_table(&cfg.keybinds, &kev, &param) == KEY_ACTION_SPLIT_V);
+  kev = (InputKeyEvent){.keysym = XKB_KEY_V,
+                        .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
+  assert(keymap_match_table(&cfg.keybinds, &kev, &param) == KEY_ACTION_NONE);
+
   /* Clamping check */
   f = fopen(cfg_path, "w");
   assert(f != NULL);

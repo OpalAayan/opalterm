@@ -75,6 +75,26 @@ static void test_action_matching(void) {
   ev = (InputKeyEvent){.keysym = XKB_KEY_Page_Down, .mods = INPUT_MOD_SHIFT};
   assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_DOWN);
 
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Up, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_LINE_UP);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Down, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_LINE_DOWN);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Home, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_TOP);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_End, .mods = INPUT_MOD_SHIFT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_SCROLL_BOTTOM);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_3, .mods = INPUT_MOD_ALT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_TAB_SELECT);
+  assert(vt == 3);
+
+  ev = (InputKeyEvent){.keysym = XKB_KEY_9, .mods = INPUT_MOD_ALT};
+  assert(keymap_match_action(&ev, &vt) == KEY_ACTION_TAB_SELECT);
+  assert(vt == 9);
+
   ev = (InputKeyEvent){.keysym = XKB_KEY_space, .mods = cs};
   assert(keymap_match_action(&ev, &vt) == KEY_ACTION_COPY_MODE);
 
@@ -158,9 +178,64 @@ static void test_vterm_encoding(void) {
   eloop_destroy(el);
 }
 
+static void test_custom_keybind_table(void) {
+  uint32_t mods = 0;
+  xkb_keysym_t sym = XKB_KEY_NoSymbol;
+
+  assert(keymap_parse_combo("ctrl+t", &mods, &sym));
+  assert(mods == INPUT_MOD_CTRL && sym == XKB_KEY_t);
+
+  assert(keymap_parse_combo("ctrl++", &mods, &sym));
+  assert(mods == INPUT_MOD_CTRL && sym == XKB_KEY_plus);
+
+  assert(keymap_parse_combo("ctrl+shift+\\", &mods, &sym));
+  assert(mods == (INPUT_MOD_CTRL | INPUT_MOD_SHIFT) && sym == XKB_KEY_backslash);
+
+  assert(keymap_parse_combo("alt+1", &mods, &sym));
+  assert(mods == INPUT_MOD_ALT && sym == XKB_KEY_1);
+
+  assert(!keymap_parse_combo("", &mods, &sym));
+  assert(!keymap_parse_combo("bogusmod+a", &mods, &sym));
+  assert(!keymap_parse_combo("ctrl+not_a_real_keysym_xyz", &mods, &sym));
+
+  KeyBindTable tbl;
+  keymap_table_defaults(&tbl);
+  int param = 0;
+
+  assert(keymap_table_override(&tbl, KEY_ACTION_NEW_TAB, 0, "ctrl+t") == 0);
+  InputKeyEvent ev = {.keysym = XKB_KEY_t, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_NEW_TAB);
+  /* Replaced default Ctrl+Shift+T should no longer match new_tab */
+  ev = (InputKeyEvent){.keysym = XKB_KEY_T,
+                       .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_NONE);
+
+  /* Unbind paste cleanly */
+  assert(keymap_table_override(&tbl, KEY_ACTION_PASTE, 0, "none") == 0);
+  ev = (InputKeyEvent){.keysym = XKB_KEY_V,
+                       .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_NONE);
+
+  /* Multi-combo + shifted punctuation equivalence */
+  assert(keymap_table_override(&tbl, KEY_ACTION_SPLIT_V, 0,
+                               "ctrl+l, ctrl+shift+\\") == 0);
+  ev = (InputKeyEvent){.keysym = XKB_KEY_l, .mods = INPUT_MOD_CTRL};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_SPLIT_V);
+  ev = (InputKeyEvent){.keysym = XKB_KEY_bar,
+                       .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_SPLIT_V);
+
+  /* VT switching always works even in custom tables */
+  ev = (InputKeyEvent){.keysym = XKB_KEY_F2,
+                       .mods = INPUT_MOD_CTRL | INPUT_MOD_ALT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_VT_SWITCH &&
+         param == 2);
+}
+
 int main(void) {
   test_action_matching();
   test_vterm_encoding();
+  test_custom_keybind_table();
   printf("test_keymap: PASS\n");
   return 0;
 }

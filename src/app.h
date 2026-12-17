@@ -1,6 +1,9 @@
 #ifndef OPALTERM_APP_H
 #define OPALTERM_APP_H
 
+#include "input/keymap.h"
+
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -13,6 +16,9 @@ typedef struct {
   int line_spacing;
   size_t scrollback_lines;
   unsigned int dpms_timeout_sec;
+  bool mouse_enabled;
+  bool natural_scrolling;
+  int mouse_scroll_lines;
   uint32_t default_bg;
   uint32_t default_fg;
   uint32_t cursor_bg;
@@ -24,6 +30,7 @@ typedef struct {
   uint32_t tabbar_active;
   uint32_t tabbar_active_bg;
   uint32_t border_color;
+  KeyBindTable keybinds;
 } AppConfig;
 
 typedef struct {
@@ -45,6 +52,9 @@ static inline AppConfig app_config_defaults(void) {
       .line_spacing = 2,
       .scrollback_lines = 10000,
       .dpms_timeout_sec = 300,
+      .mouse_enabled = true,
+      .natural_scrolling = false,
+      .mouse_scroll_lines = 3,
       .default_bg = 0x002E3440,
       .default_fg = 0x00D8DEE9,
       .cursor_bg = 0x00D8DEE9,
@@ -57,6 +67,7 @@ static inline AppConfig app_config_defaults(void) {
       .tabbar_active_bg = 0x003B4252,
       .border_color = 0x00434C5E,
   };
+  keymap_table_defaults(&cfg.keybinds);
   return cfg;
 }
 

@@ -3,11 +3,13 @@
 #include "mux/mux.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 typedef struct {
@@ -91,7 +93,11 @@ static bool screen_has_needle(void *ud) {
 }
 
 static void send_copy_key(Mux *mux, xkb_keysym_t sym, uint32_t mods) {
-  InputKeyEvent ev = {.keysym = sym, .mods = mods};
+  InputKeyEvent ev = {
+      .keysym = sym,
+      .codepoint = xkb_keysym_to_utf32(sym),
+      .mods = mods,
+  };
   mux_handle_key(mux, &ev);
 }
 
@@ -276,6 +282,209 @@ int main(void) {
   };
   pump_until(el, screen_has_needle, &spred, 2000);
   assert(screen_has_needle(&spred));
+
+  /* Phase 6: tab select, top/bottom scroll, pointer focus/wheel/drag/middle, search */
+  assert(mux_new_tab(ctx.mux) == 0);
+  assert(mux_tab_count(ctx.mux) == 2 && mux_active_tab_index(ctx.mux) == 1);
+  assert(mux_select_tab(ctx.mux, 0) == 0 && mux_active_tab_index(ctx.mux) == 0);
+  assert(mux_select_tab(ctx.mux, 99) == -EINVAL);
+
+  /* Click tab #2 in tab bar */
+  char lbl0[48];
+  int lbl0_len = mux_format_tab_label(mux_get_tab(ctx.mux, 0), 0, lbl0,
+                                      sizeof(lbl0));
+  InputPointerEvent pev = {
+      .kind = INPUT_PTR_BUTTON,
+      .x = (lbl0_len + 1) * 10 + 5,
+      .y = 4,
+      .button = INPUT_PTR_BTN_LEFT,
+      .pressed = true,
+      .click_count = 1,
+  };
+  int hit_t = mux_tab_at_pixel(ctx.mux, pev.x, pev.y);
+  assert(hit_t == 1);
+  mux_handle_pointer(ctx.mux, &pev);
+  assert(mux_active_tab_index(ctx.mux) == 1);
+
+  /* Close second tab, return to tab 0 */
+  assert(mux_close_active_pane(ctx.mux) == 0);
+  assert(mux_tab_count(ctx.mux) == 1);
+  p0 = mux_active_pane(ctx.mux);
+
+  /* Generate numbered scrollback lines for search and wheel/top/bottom */
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  for (int i = 1; i <= 40; i++) {
+    char sbuf[40];
+    int n = snprintf(sbuf, sizeof(sbuf), "FINDME_%02d ALPHA_WORD\r\n", i);
+    vterm_input_write(p0->vt, sbuf, (size_t)n);
+  }
+  vterm_screen_flush_damage(p0->vtscreen);
+
+  /* Scroll top/bottom helpers */
+  assert(mux_scroll_top(ctx.mux) == 0 &&
+         p0->scroll_offset == scrollback_count(p0->scrollback));
+  assert(mux_scroll_bottom(ctx.mux) == 0 && p0->scroll_offset == 0);
+
+  /* Copy-mode scrollback search ('/', 'n', 'N', plus missing query) */
+  assert(mux_enter_copy_mode(ctx.mux) == 0);
+  send_copy_key(ctx.mux, XKB_KEY_slash, 0);
+  const char *q = "findme_03";
+  for (size_t k = 0; q[k]; k++)
+    send_copy_key(ctx.mux, (xkb_keysym_t)q[k], 0);
+  send_copy_key(ctx.mux, XKB_KEY_Return, 0);
+  assert(p0->copy.active && !p0->copy.search_no_match);
+  assert(p0->copy.search_len == strlen(q));
+  assert(p0->copy.cursor_col == 0);
+  VTermScreenCell match_cell;
+  assert(pane_get_logical_cell(p0, p0->copy.cursor_line, 8, &match_cell) == 0);
+  assert(match_cell.chars[0] == '3');
+
+  /* Also search generic prefix + n/N */
+  send_copy_key(ctx.mux, XKB_KEY_slash, 0);
+  const char *q2 = "FINDME_";
+  for (size_t k = 0; q2[k]; k++)
+    send_copy_key(ctx.mux, (xkb_keysym_t)q2[k], 0);
+  send_copy_key(ctx.mux, XKB_KEY_Return, 0);
+  int line1 = p0->copy.cursor_line;
+  send_copy_key(ctx.mux, XKB_KEY_n, 0);
+  int line2 = p0->copy.cursor_line;
+  assert(line2 != line1);
+  send_copy_key(ctx.mux, XKB_KEY_N, INPUT_MOD_SHIFT);
+  assert(p0->copy.cursor_line == line1);
+
+  /* Unmatched search sets search_no_match */
+  send_copy_key(ctx.mux, XKB_KEY_slash, 0);
+  send_copy_key(ctx.mux, XKB_KEY_z, 0);
+  send_copy_key(ctx.mux, XKB_KEY_z, 0);
+  send_copy_key(ctx.mux, XKB_KEY_Return, 0);
+  assert(p0->copy.search_no_match);
+  mux_exit_copy_mode(ctx.mux);
+
+  /* Split vertically, hover-scroll right pane without stealing focus, then click to focus */
+  assert(mux_split_v(ctx.mux) == 0);
+  const Tab *split_tab = mux_active_tab(ctx.mux);
+  assert(tab_pane_count(split_tab) == 2);
+  Pane *right_p = mux_active_pane(ctx.mux);
+  assert(mux_focus_dir(ctx.mux, MUX_DIR_LEFT) == 0);
+  Pane *left_p = mux_active_pane(ctx.mux);
+  assert(left_p != right_p);
+
+  for (int i = 1; i <= 35; i++) {
+    char sbuf[32];
+    int n = snprintf(sbuf, sizeof(sbuf), "RPANE_%02d\r\n", i);
+    vterm_input_write(right_p->vt, sbuf, (size_t)n);
+  }
+  vterm_screen_flush_damage(right_p->vtscreen);
+
+  int rpx = tm.work_x + right_p->start_col_px + 20;
+  int rpy = tm.work_y + right_p->start_row_px + 20;
+  InputPointerEvent wev = {
+      .kind = INPUT_PTR_WHEEL,
+      .x = rpx,
+      .y = rpy,
+      .wheel_steps = 2,
+  };
+  mux_handle_pointer(ctx.mux, &wev);
+  assert(right_p->scroll_offset > 0);
+  assert(mux_active_pane(ctx.mux) == left_p); /* focus stays on left pane */
+
+  /* Click right pane to focus + double-click word yank */
+  vterm_input_write(left_p->vt, "\x1b[2J\x1b[HDRAG_TEST WORD_TWO", 25);
+  vterm_screen_flush_damage(left_p->vtscreen);
+  int lpx = tm.work_x + left_p->start_col_px + 2;
+  int lpy = tm.work_y + left_p->start_row_px + 2;
+  InputPointerEvent dbl = {
+      .kind = INPUT_PTR_BUTTON,
+      .x = lpx,
+      .y = lpy,
+      .button = INPUT_PTR_BTN_LEFT,
+      .pressed = true,
+      .click_count = 2,
+  };
+  mux_handle_pointer(ctx.mux, &dbl);
+  dbl.pressed = false;
+  mux_handle_pointer(ctx.mux, &dbl);
+  clip = mux_clipboard(ctx.mux, &clip_len);
+  assert(clip_len == 9 && strcmp(clip, "DRAG_TEST") == 0);
+
+  /* Click right pane to focus, drag-select 4 chars ("WORD"), release yanks */
+  InputPointerEvent click_r = {
+      .kind = INPUT_PTR_BUTTON,
+      .x = rpx,
+      .y = rpy,
+      .button = INPUT_PTR_BTN_LEFT,
+      .pressed = true,
+      .click_count = 1,
+  };
+  mux_handle_pointer(ctx.mux, &click_r);
+  assert(mux_active_pane(ctx.mux) == right_p);
+  click_r.pressed = false;
+  mux_handle_pointer(ctx.mux, &click_r);
+
+  int drag_x0 = tm.work_x + left_p->start_col_px + 10 * 10 + 1; /* col 10 ('W') */
+  int drag_x1 = tm.work_x + left_p->start_col_px + 13 * 10 + 1; /* col 13 ('D') */
+  InputPointerEvent drag = {
+      .kind = INPUT_PTR_BUTTON,
+      .x = drag_x0,
+      .y = lpy,
+      .button = INPUT_PTR_BTN_LEFT,
+      .pressed = true,
+      .click_count = 1,
+  };
+  mux_handle_pointer(ctx.mux, &drag);
+  InputPointerEvent mov = {
+      .kind = INPUT_PTR_MOVE,
+      .x = drag_x1,
+      .y = lpy,
+      .buttons_mask = 1U << INPUT_PTR_BTN_LEFT,
+  };
+  mux_handle_pointer(ctx.mux, &mov);
+  drag.x = drag_x1;
+  drag.pressed = false;
+  mux_handle_pointer(ctx.mux, &drag);
+  clip = mux_clipboard(ctx.mux, &clip_len);
+  assert(clip_len == 4 && strcmp(clip, "WORD") == 0);
+
+  /* Middle-click calls mux_paste cleanly; captured mouse forwards unless Shift */
+  InputPointerEvent mid = {
+      .kind = INPUT_PTR_BUTTON,
+      .x = lpx,
+      .y = lpy,
+      .button = INPUT_PTR_BTN_MIDDLE,
+      .pressed = true,
+  };
+  mux_handle_pointer(ctx.mux, &mid);
+  mid.pressed = false;
+  mux_handle_pointer(ctx.mux, &mid);
+
+  left_p->scroll_offset = 0;
+  vterm_input_write(left_p->vt, "\x1b[?1000h", 8);
+  vterm_screen_flush_damage(left_p->vtscreen);
+  assert(left_p->mouse_mode == VTERM_PROP_MOUSE_CLICK);
+
+  /* Without Shift: wheel does NOT change local scroll_offset (forwards to vterm) */
+  wev.x = lpx;
+  wev.y = lpy;
+  wev.wheel_steps = 2;
+  wev.mods = 0;
+  mux_handle_pointer(ctx.mux, &wev);
+  assert(left_p->scroll_offset == 0);
+
+  /* With Shift held: wheel bypasses app mouse capture and scrolls locally */
+  for (int i = 1; i <= 35; i++) {
+    char sbuf[32];
+    int n = snprintf(sbuf, sizeof(sbuf), "CAPTURE_%02d\r\n", i);
+    vterm_input_write(left_p->vt, sbuf, (size_t)n);
+  }
+  vterm_screen_flush_damage(left_p->vtscreen);
+  wev.mods = INPUT_MOD_SHIFT;
+  mux_handle_pointer(ctx.mux, &wev);
+  assert(left_p->scroll_offset > 0);
+  vterm_input_write(left_p->vt, "\x1b[?1000l", 8);
+  vterm_screen_flush_damage(left_p->vtscreen);
+
+  /* Close split pane back to 1 */
+  assert(mux_close_active_pane(ctx.mux) == 0);
 
   /* Close final tab */
   assert(mux_close_active_pane(ctx.mux) == 0);
