@@ -49,6 +49,9 @@ typedef struct {
 
   EloopTimer *resume_timer;
   EloopTimer *dpms_timer;
+  EloopTimer *cursor_blink_timer;
+  EloopTimer *anim_timer;
+  bool cursor_blink_on;
   int resume_retries;
   bool gui_active;
 } App;
@@ -143,6 +146,12 @@ static void app_try_render(App *app) {
 
   mux_clear_render_flag(app->mux);
   app->pending_redraw = render_has_dirty(app->renderer);
+  if (app->anim_timer) {
+    if (render_needs_anim_tick(app->renderer))
+      eloop_timer_update(app->anim_timer, 16, 16);
+    else
+      eloop_timer_update(app->anim_timer, 0, 0);
+  }
 
   if (n_damage == 0)
     return;
@@ -158,13 +167,46 @@ static void on_drm_pflip(void *userdata) {
   app_try_render(app);
 }
 
+static void on_cursor_blink_timer(EloopTimer *timer, uint64_t exp,
+                                  void *userdata) {
+  (void)timer;
+  (void)exp;
+  App *app = userdata;
+  if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat) ||
+      drm_is_dpms_off(&app->drm) || !app->cfg.cursor_blink)
+    return;
+  app->cursor_blink_on = !app->cursor_blink_on;
+  if (app->renderer) {
+    render_set_cursor_blink_phase(app->renderer, app->cursor_blink_on);
+    app->pending_redraw = true;
+  }
+}
+
+static void on_anim_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
+  (void)timer;
+  (void)exp;
+  App *app = userdata;
+  if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat) ||
+      drm_is_dpms_off(&app->drm))
+    return;
+  app->pending_redraw = true;
+}
+
 static void app_reset_idle_timer(App *app, bool wake_display) {
   if (!app)
     return;
   if (wake_display && app->drm_ready && drm_is_dpms_off(&app->drm)) {
     if (drm_set_dpms(&app->drm, true) == 0) {
-      if (app->renderer)
+      if (app->renderer) {
+        app->cursor_blink_on = true;
+        render_set_cursor_blink_phase(app->renderer, true);
         render_invalidate(app->renderer);
+      }
+      if (app->cursor_blink_timer && app->cfg.cursor_blink &&
+          app->cfg.cursor_blink_ms > 0) {
+        eloop_timer_update(app->cursor_blink_timer, app->cfg.cursor_blink_ms,
+                           app->cfg.cursor_blink_ms);
+      }
       app->pending_redraw = true;
       app_try_render(app);
     }
@@ -182,6 +224,10 @@ static void on_dpms_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
   App *app = userdata;
   if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat))
     return;
+  if (app->cursor_blink_timer)
+    eloop_timer_update(app->cursor_blink_timer, 0, 0);
+  if (app->anim_timer)
+    eloop_timer_update(app->anim_timer, 0, 0);
   drm_set_dpms(&app->drm, false);
 }
 
@@ -217,6 +263,14 @@ static void app_finish_resume(App *app) {
     mux_request_render(app->mux);
   }
   app_reset_idle_timer(app, false);
+  if (app->cursor_blink_timer && app->cfg.cursor_blink &&
+      app->cfg.cursor_blink_ms > 0) {
+    app->cursor_blink_on = true;
+    if (app->renderer)
+      render_set_cursor_blink_phase(app->renderer, true);
+    eloop_timer_update(app->cursor_blink_timer, app->cfg.cursor_blink_ms,
+                       app->cfg.cursor_blink_ms);
+  }
   app_try_render(app);
 }
 
@@ -262,6 +316,10 @@ static void on_seat_disable(void *userdata) {
     eloop_timer_update(app->resume_timer, 0, 0);
   if (app->dpms_timer)
     eloop_timer_update(app->dpms_timer, 0, 0);
+  if (app->cursor_blink_timer)
+    eloop_timer_update(app->cursor_blink_timer, 0, 0);
+  if (app->anim_timer)
+    eloop_timer_update(app->anim_timer, 0, 0);
   if (app->input)
     input_sleep(app->input);
   if (app->drm_ready)
@@ -295,6 +353,10 @@ static int on_gui_acquire(char *err_buf, size_t err_sz, void *userdata) {
     eloop_timer_update(app->resume_timer, 0, 0);
   if (app->dpms_timer)
     eloop_timer_update(app->dpms_timer, 0, 0);
+  if (app->cursor_blink_timer)
+    eloop_timer_update(app->cursor_blink_timer, 0, 0);
+  if (app->anim_timer)
+    eloop_timer_update(app->anim_timer, 0, 0);
 
   app->gui_active = true;
   if (app->input)
@@ -372,9 +434,35 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
     return;
   }
   app_reset_idle_timer(app, false);
+  if (app->cfg.cursor_blink && app->cursor_blink_timer &&
+      app->cfg.cursor_blink_ms > 0) {
+    app->cursor_blink_on = true;
+    if (app->renderer)
+      render_set_cursor_blink_phase(app->renderer, true);
+    eloop_timer_update(app->cursor_blink_timer, app->cfg.cursor_blink_ms,
+                       app->cfg.cursor_blink_ms);
+  }
 
   int param = 0;
-  switch (keymap_match_table(&app->cfg.keybinds, ev, &param)) {
+  KeyAction act = keymap_match_table(&app->cfg.keybinds, ev, &param);
+  if (act != KEY_ACTION_NONE && ev->is_repeat) {
+    switch (act) {
+    case KEY_ACTION_VT_SWITCH:
+    case KEY_ACTION_NEW_TAB:
+    case KEY_ACTION_CLOSE_PANE:
+    case KEY_ACTION_CLOSE_TAB:
+    case KEY_ACTION_SPLIT_V:
+    case KEY_ACTION_SPLIT_H:
+    case KEY_ACTION_COPY_MODE:
+    case KEY_ACTION_COPY_YANK:
+    case KEY_ACTION_TAB_SELECT:
+      return;
+    default:
+      break;
+    }
+  }
+
+  switch (act) {
   case KEY_ACTION_VT_SWITCH:
     seat_switch_vt(app->seat, param);
     return;
@@ -383,6 +471,9 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
     return;
   case KEY_ACTION_CLOSE_PANE:
     mux_close_active_pane(app->mux);
+    return;
+  case KEY_ACTION_CLOSE_TAB:
+    mux_close_active_tab(app->mux);
     return;
   case KEY_ACTION_NEXT_TAB:
     mux_next_tab(app->mux);
@@ -709,6 +800,18 @@ int main(int argc, char **argv) {
   if (!app.dpms_timer)
     goto cleanup;
 
+  app.cursor_blink_on = true;
+  uint64_t blink_ms =
+      app.cfg.cursor_blink ? (uint64_t)app.cfg.cursor_blink_ms : 0U;
+  app.cursor_blink_timer = eloop_add_timer(app.el, blink_ms, blink_ms,
+                                           on_cursor_blink_timer, &app);
+  if (!app.cursor_blink_timer)
+    goto cleanup;
+
+  app.anim_timer = eloop_add_timer(app.el, 0, 0, on_anim_timer, &app);
+  if (!app.anim_timer)
+    goto cleanup;
+
   PtySpawnOpts spawn_opts = {
       .uid = tu.uid,
       .gid = tu.gid,
@@ -738,6 +841,14 @@ cleanup:
   if (app.mux) {
     mux_destroy(app.mux);
     app.mux = NULL;
+  }
+  if (app.anim_timer) {
+    eloop_del_timer(app.el, app.anim_timer);
+    app.anim_timer = NULL;
+  }
+  if (app.cursor_blink_timer) {
+    eloop_del_timer(app.el, app.cursor_blink_timer);
+    app.cursor_blink_timer = NULL;
   }
   if (app.dpms_timer) {
     eloop_del_timer(app.el, app.dpms_timer);

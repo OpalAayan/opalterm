@@ -74,6 +74,10 @@ Run each scenario inside the live `opalterm` session:
    - Enter copy mode (`Ctrl+Shift+Space`), press `/`, type a search string, press `Enter`, and cycle matches with `n` / `Shift+N`.
    - Test `[keybindings]` overrides (e.g. `new_tab = ctrl+t`, `split_v = ctrl+l`) in `~/.config/opalterm/config`.
 
+9. **Inline Sixel Graphics, Cursor Shapes, Blink & Trail**:
+   - Render Sixel images directly in `opalterm` (`fastfetch --logo-type sixel`, `chafa -f sixel <img.png>`, `img2sixel`, `lsix`, or `yazi`), verify clipping inside split panes, scrollback upward shift (`Shift+PgUp` / wheel), and clearing on `clear`.
+   - Test `[cursor]` options (`shape = beam` / `hollow` / `underline` / `block`, `blink = true`, `blink_interval = 530`, `thickness = 2`, `trail = 180`), and confirm middle-tab close (`4` out of `6`) closes the focused tab rather than the last tab.
+
 ## 4. Inspect Runtime Logs
 
 ```sh

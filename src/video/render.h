@@ -36,6 +36,12 @@ void render_clear_cache(Renderer *r);
 /* Configure software fallback pointer overlay (used when DRM HW cursor is absent). */
 void render_set_sw_pointer(Renderer *r, bool visible, int x, int y);
 
+/* Set cursor blink visibility phase (true = visible, false = hidden). */
+void render_set_cursor_blink_phase(Renderer *r, bool on);
+
+/* Return true while an active animation (e.g. cursor trail) needs 60fps ticks. */
+bool render_needs_anim_tick(const Renderer *r);
+
 /* Diff terminal state + tab bar, draw changed cells into back buffer `fb`
  * (`stride_px` uint32_ts per row), and append coalesced horizontal damage
  * rectangles to `out_damage`. Sets *out_n_damage = 0 when nothing changed.

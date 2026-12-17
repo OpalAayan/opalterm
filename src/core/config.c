@@ -143,6 +143,7 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
   bool sec_term = (strcmp(section, "terminal") == 0);
   bool sec_colors = (strcmp(section, "colors") == 0);
   bool sec_mouse = (strcmp(section, "mouse") == 0);
+  bool sec_cursor = (strcmp(section, "cursor") == 0);
   bool sec_keys =
       (strcmp(section, "keybindings") == 0 || strcmp(section, "keys") == 0);
 
@@ -281,6 +282,81 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
         cfg->mouse_scroll_lines = (int)v;
       else
         LOG_WARN("config line %d: invalid scroll_lines '%s'\n", line_no, val);
+      return;
+    }
+  }
+
+  if (sec_cursor || sec_term || sec_empty) {
+    if ((sec_cursor && strcmp(key, "shape") == 0) ||
+        strcmp(key, "cursor_shape") == 0) {
+      strip_quotes(val);
+      if (strcasecmp(val, "block") == 0)
+        cfg->cursor_shape = CURSOR_SHAPE_BLOCK;
+      else if (strcasecmp(val, "underline") == 0 || strcasecmp(val, "under") == 0)
+        cfg->cursor_shape = CURSOR_SHAPE_UNDERLINE;
+      else if (strcasecmp(val, "beam") == 0 || strcasecmp(val, "bar") == 0 ||
+               strcasecmp(val, "ibeam") == 0 || strcasecmp(val, "line") == 0)
+        cfg->cursor_shape = CURSOR_SHAPE_BEAM;
+      else if (strcasecmp(val, "hollow") == 0 ||
+               strcasecmp(val, "outline") == 0 || strcasecmp(val, "box") == 0)
+        cfg->cursor_shape = CURSOR_SHAPE_HOLLOW;
+      else
+        LOG_WARN("config line %d: invalid cursor shape '%s'\n", line_no, val);
+      return;
+    }
+    if ((sec_cursor && strcmp(key, "blink") == 0) ||
+        strcmp(key, "cursor_blink") == 0) {
+      strip_quotes(val);
+      bool b = false;
+      if (parse_bool_val(val, &b))
+        cfg->cursor_blink = b;
+      else
+        LOG_WARN("config line %d: invalid boolean '%s' for %s\n", line_no, val,
+                 key);
+      return;
+    }
+    if ((sec_cursor && strcmp(key, "blink_interval") == 0) ||
+        strcmp(key, "cursor_blink_interval") == 0) {
+      unsigned long v = 0;
+      if (parse_uint_range(val, 0UL, 2000UL, &v)) {
+        if (v == 0UL) {
+          cfg->cursor_blink = false;
+        } else {
+          if (v < 100UL)
+            v = 100UL;
+          cfg->cursor_blink_ms = (unsigned int)v;
+        }
+      } else {
+        LOG_WARN("config line %d: invalid blink_interval '%s'\n", line_no, val);
+      }
+      return;
+    }
+    if ((sec_cursor && strcmp(key, "thickness") == 0) ||
+        strcmp(key, "cursor_thickness") == 0) {
+      unsigned long v = 0;
+      if (parse_uint_range(val, 1UL, 4UL, &v))
+        cfg->cursor_thickness = (int)v;
+      else
+        LOG_WARN("config line %d: invalid thickness '%s'\n", line_no, val);
+      return;
+    }
+    if ((sec_cursor && strcmp(key, "trail") == 0) ||
+        strcmp(key, "cursor_trail") == 0) {
+      unsigned long v = 0;
+      if (parse_uint_range(val, 0UL, 1000UL, &v))
+        cfg->cursor_trail_ms = (unsigned int)v;
+      else
+        LOG_WARN("config line %d: invalid cursor trail '%s'\n", line_no, val);
+      return;
+    }
+    if ((sec_cursor && strcmp(key, "trail_threshold") == 0) ||
+        strcmp(key, "cursor_trail_threshold") == 0) {
+      unsigned long v = 0;
+      if (parse_uint_range(val, 1UL, 20UL, &v))
+        cfg->cursor_trail_threshold = (int)v;
+      else
+        LOG_WARN("config line %d: invalid trail_threshold '%s'\n", line_no,
+                 val);
       return;
     }
   }

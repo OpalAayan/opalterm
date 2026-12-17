@@ -250,6 +250,7 @@ bool keymap_action_from_name(const char *name, KeyAction *out_action,
   } map[] = {
       {"new_tab", KEY_ACTION_NEW_TAB},
       {"close_pane", KEY_ACTION_CLOSE_PANE},
+      {"close_tab", KEY_ACTION_CLOSE_TAB},
       {"next_tab", KEY_ACTION_NEXT_TAB},
       {"prev_tab", KEY_ACTION_PREV_TAB},
       {"split_v", KEY_ACTION_SPLIT_V},

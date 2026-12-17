@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <vterm.h>
 
 #define RENDER_GLYPH_CACHE_CAP 4096U
@@ -47,6 +48,25 @@ struct Renderer {
   RenderRect sw_ptr_drawn_rect[2];
   uint8_t sw_ptr_parity;
   uint8_t sw_ptr_dirty;
+
+  bool cursor_blink_on;
+  bool cursor_pos_valid;
+  const Pane *last_cursor_pane;
+  int last_cur_row;
+  int last_cur_col;
+  float cur_x1;
+  float cur_y1;
+  float cur_x2;
+  float cur_y2;
+  float trail_x1;
+  float trail_y1;
+  float trail_x2;
+  float trail_y2;
+  bool trail_active;
+  uint64_t trail_last_ms;
+  uint8_t trail_dirty;
+  bool trail_drawn_valid[2];
+  RenderRect trail_drawn_rect[2];
 };
 
 static inline bool cell_equal(const CachedCell *a, const CachedCell *b) {
@@ -112,6 +132,12 @@ static int alloc_grids(Renderer *r, uint32_t fb_w, uint32_t fb_h,
   r->metrics = tm;
   r->sw_ptr_drawn_valid[0] = false;
   r->sw_ptr_drawn_valid[1] = false;
+  r->trail_drawn_valid[0] = false;
+  r->trail_drawn_valid[1] = false;
+  r->trail_active = false;
+  r->trail_dirty = 0;
+  r->cursor_pos_valid = false;
+  r->last_cursor_pane = NULL;
   r->sw_ptr_parity = 0;
   render_invalidate(r);
   return 0;
@@ -125,6 +151,8 @@ Renderer *render_create(uint32_t fb_w, uint32_t fb_h, const FontState *fs,
   Renderer *r = calloc(1, sizeof(*r));
   if (!r)
     return NULL;
+
+  r->cursor_blink_on = true;
 
   r->glyph_cache = lru_create(RENDER_GLYPH_CACHE_CAP, font_glyph_free);
   if (!r->glyph_cache) {
@@ -178,7 +206,8 @@ void render_clear_cache(Renderer *r) {
 bool render_has_dirty(const Renderer *r) {
   if (!r)
     return false;
-  if (r->needs_full_bg > 0 || r->tabbar_bg_dirty > 0 || r->sw_ptr_dirty > 0)
+  if (r->needs_full_bg > 0 || r->tabbar_bg_dirty > 0 || r->sw_ptr_dirty > 0 ||
+      r->trail_dirty > 0 || r->trail_active)
     return true;
   if (r->tabbar) {
     for (int c = 0; c < r->tabbar_cols; c++) {
@@ -227,22 +256,38 @@ static void fill_solid_rect(uint32_t *fb, uint32_t stride_px, int fb_w,
 }
 
 static void draw_cursor_overlay(uint32_t *fb, uint32_t stride_px, int fb_w,
-                                int fb_h, const FontState *fs, int px_x,
+                                int fb_h, const AppConfig *cfg, int px_x,
                                 int px_y, int draw_w, int draw_h,
                                 const CachedCell *c) {
-  int thick = fs->underline_thickness > 1 ? fs->underline_thickness : 2;
-  if (c->cursor_style == VTERM_PROP_CURSORSHAPE_UNDERLINE) {
+  if (draw_w <= 0 || draw_h <= 0)
+    return;
+  int thick = (cfg && cfg->cursor_thickness > 0) ? cfg->cursor_thickness : 2;
+  if (thick > draw_w)
+    thick = draw_w;
+  if (thick > draw_h)
+    thick = draw_h;
+
+  if (c->cursor_style == CURSOR_SHAPE_UNDERLINE) {
     fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x, px_y + draw_h - thick,
                     px_x + draw_w, px_y + draw_h, c->cursor_color);
-  } else if (c->cursor_style == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
+  } else if (c->cursor_style == CURSOR_SHAPE_BEAM) {
     fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x, px_y, px_x + thick,
                     px_y + draw_h, c->cursor_color);
+  } else if (c->cursor_style == CURSOR_SHAPE_HOLLOW) {
+    fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x, px_y, px_x + draw_w,
+                    px_y + thick, c->cursor_color);
+    fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x, px_y + draw_h - thick,
+                    px_x + draw_w, px_y + draw_h, c->cursor_color);
+    fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x, px_y, px_x + thick,
+                    px_y + draw_h, c->cursor_color);
+    fill_solid_rect(fb, stride_px, fb_w, fb_h, px_x + draw_w - thick, px_y,
+                    px_x + draw_w, px_y + draw_h, c->cursor_color);
   }
 }
 
 static void draw_cached_cell(Renderer *r, uint32_t *fb, uint32_t stride_px,
-                             const FontState *fs, int px_x, int px_y,
-                             const CachedCell *c) {
+                             const FontState *fs, const AppConfig *cfg,
+                             int px_x, int px_y, const CachedCell *c) {
   if (c->width_cells == 0)
     return;
 
@@ -262,7 +307,7 @@ static void draw_cached_cell(Renderer *r, uint32_t *fb, uint32_t stride_px,
   if (is_blank) {
     fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x, px_y,
                     px_x + draw_w, px_y + draw_h, c->bg);
-    draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, fs, px_x,
+    draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, cfg, px_x,
                         px_y, draw_w, draw_h, c);
     return;
   }
@@ -284,7 +329,7 @@ static void draw_cached_cell(Renderer *r, uint32_t *fb, uint32_t stride_px,
   if (!g || !g->alpha) {
     fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x, px_y,
                     px_x + draw_w, px_y + draw_h, c->bg);
-    draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, fs, px_x,
+    draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, cfg, px_x,
                         px_y, draw_w, draw_h, c);
     if (!cached)
       font_glyph_free(g);
@@ -304,8 +349,8 @@ static void draw_cached_cell(Renderer *r, uint32_t *fb, uint32_t stride_px,
       dst[x] = render_blend_xrgb(c->fg, c->bg, src[x]);
   }
 
-  draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, fs, px_x, px_y,
-                      draw_w, draw_h, c);
+  draw_cursor_overlay(fb, stride_px, (int)r->fb_w, (int)r->fb_h, cfg, px_x,
+                      px_y, draw_w, draw_h, c);
 
   if (!cached)
     font_glyph_free(g);
@@ -494,8 +539,8 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
 
       fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x, 0,
                       cell_end, bar_bottom, r->tabbar[c].bg);
-      draw_cached_cell(r, fb, stride_px, fs, px_x, r->metrics.tab_text_y,
-                       &r->tabbar[c]);
+      draw_cached_cell(r, fb, stride_px, fs, cfg, px_x,
+                       r->metrics.tab_text_y, &r->tabbar[c]);
       if (r->tabbar[c].tab_active && bar_bottom >= fs->cell_h + 2) {
         fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, px_x,
                         bar_bottom - 2, cell_end, bar_bottom,
@@ -603,6 +648,98 @@ static void draw_pane_scrollbar_cb(LayoutNode *leaf, void *ud) {
               (RenderRect){x1, y1, x2 - 1, y2});
 }
 
+static void check_pane_sixels_cb(LayoutNode *leaf, void *ud) {
+  bool *has = ud;
+  const Pane *p = leaf ? (const Pane *)leaf->pane : NULL;
+  if (p && p->num_sixels > 0U)
+    *has = true;
+}
+
+static void draw_pane_sixels_cb(LayoutNode *leaf, void *ud) {
+  const SplitDrawCtx *ctx = ud;
+  const Renderer *r = ctx->r;
+  const FontState *fs = ctx->fs;
+  const Pane *pane = leaf ? (const Pane *)leaf->pane : NULL;
+  if (!pane || pane->num_sixels == 0U)
+    return;
+
+  int pane_x1 = r->metrics.work_x + pane->start_col_px;
+  int pane_y1 = r->metrics.work_y + pane->start_row_px;
+  int pane_x2 = pane_x1 + pane->term_cols * fs->cell_w;
+  int pane_y2 = pane_y1 + pane->term_rows * fs->cell_h;
+  int clip_x1 = pane_x1 < 0 ? 0 : pane_x1;
+  int clip_y1 = pane_y1 < 0 ? 0 : pane_y1;
+  int clip_x2 = (pane_x2 > (int)r->fb_w) ? (int)r->fb_w : pane_x2;
+  int clip_y2 = (pane_y2 > (int)r->fb_h) ? (int)r->fb_h : pane_y2;
+  if (clip_x1 >= clip_x2 || clip_y1 >= clip_y2)
+    return;
+
+  for (size_t i = 0; i < pane->num_sixels; i++) {
+    const PaneSixel *ps = &pane->sixels[i];
+    if (!ps->img || !ps->img->pixels || ps->altscreen != pane->altscreen)
+      continue;
+
+    int img_x0 = pane_x1 + ps->anchor_col * fs->cell_w;
+    int logical_y = ps->anchor_line + (int)pane->scroll_offset;
+    int img_y0 = pane_y1 + logical_y * fs->cell_h;
+    int img_x1 = img_x0 + (int)ps->img->width;
+    int img_y1 = img_y0 + (int)ps->img->height;
+
+    int vx1 = img_x0 > clip_x1 ? img_x0 : clip_x1;
+    int vy1 = img_y0 > clip_y1 ? img_y0 : clip_y1;
+    int vx2 = img_x1 < clip_x2 ? img_x1 : clip_x2;
+    int vy2 = img_y1 < clip_y2 ? img_y1 : clip_y2;
+    if (vx1 >= vx2 || vy1 >= vy2)
+      continue;
+
+    for (int py = vy1; py < vy2; py++) {
+      uint32_t sy = (uint32_t)(py - img_y0);
+      const uint32_t *src =
+          ps->img->pixels + (size_t)sy * (size_t)ps->img->width;
+      uint32_t *dst = ctx->fb + (size_t)py * (size_t)ctx->stride_px;
+      for (int px = vx1; px < vx2; px++) {
+        uint32_t sx = (uint32_t)(px - img_x0);
+        uint32_t pixel = src[sx];
+        if (pixel & 0xFF000000U)
+          dst[px] = pixel & 0x00FFFFFFU;
+      }
+    }
+
+    emit_damage(ctx->out_damage, ctx->max_damage, ctx->n_damage,
+                (RenderRect){vx1, vy1, vx2, vy2});
+  }
+}
+
+static uint64_t monotonic_ms_render(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void blend_solid_rect(uint32_t *fb, uint32_t stride_px, int fb_w,
+                             int fb_h, int x1, int y1, int x2, int y2,
+                             uint32_t fg, uint8_t alpha) {
+  if (x1 < 0)
+    x1 = 0;
+  if (y1 < 0)
+    y1 = 0;
+  if (x2 > fb_w)
+    x2 = fb_w;
+  if (y2 > fb_h)
+    y2 = fb_h;
+  if (x1 >= x2 || y1 >= y2)
+    return;
+
+  for (int y = y1; y < y2; y++) {
+    uint32_t *row = fb + (size_t)y * (size_t)stride_px;
+    for (int x = x1; x < x2; x++)
+      row[x] = render_blend_xrgb(fg, row[x], alpha);
+  }
+}
+
+static float fabs_f(float v) { return (v < 0.0f) ? -v : v; }
+
 static void mark_rect_cells_dirty(Renderer *r, const FontState *fs,
                                   RenderRect rc) {
   if (rc.x2 <= rc.x1 || rc.y2 <= rc.y1)
@@ -707,6 +844,15 @@ void render_set_sw_pointer(Renderer *r, bool visible, int x, int y) {
   r->sw_ptr_dirty = 2;
 }
 
+void render_set_cursor_blink_phase(Renderer *r, bool on) {
+  if (r)
+    r->cursor_blink_on = on;
+}
+
+bool render_needs_anim_tick(const Renderer *r) {
+  return r && r->trail_active;
+}
+
 typedef struct {
   Renderer *r;
   const FontState *fs;
@@ -786,21 +932,25 @@ static void update_leaf_cells_cb(LayoutNode *leaf, void *ud) {
             col == pane->copy.cursor_col) {
           fg = cfg->cursor_fg;
           bg = cfg->cursor_bg;
-          cstyle = VTERM_PROP_CURSORSHAPE_BLOCK;
+          cstyle = CURSOR_SHAPE_BLOCK;
           ccolor = cfg->cursor_bg;
         }
       } else if (is_active_pane && pane->cursor_visible &&
                  pane->scroll_offset == 0 && row == cursor_pos.row &&
                  col == cursor_pos.col) {
-        if (pane->cursor_shape == VTERM_PROP_CURSORSHAPE_UNDERLINE ||
-            pane->cursor_shape == VTERM_PROP_CURSORSHAPE_BAR_LEFT) {
-          cstyle = (uint8_t)pane->cursor_shape;
-          ccolor = cfg->cursor_bg;
-        } else {
-          fg = cfg->cursor_fg;
-          bg = cfg->cursor_bg;
-          cstyle = VTERM_PROP_CURSORSHAPE_BLOCK;
-          ccolor = cfg->cursor_bg;
+        bool blink_active = cfg->cursor_blink && pane->cursor_blink;
+        if (!blink_active || r->cursor_blink_on) {
+          if (pane->cursor_shape == CURSOR_SHAPE_UNDERLINE ||
+              pane->cursor_shape == CURSOR_SHAPE_BEAM ||
+              pane->cursor_shape == CURSOR_SHAPE_HOLLOW) {
+            cstyle = (uint8_t)pane->cursor_shape;
+            ccolor = cfg->cursor_bg;
+          } else {
+            fg = cfg->cursor_fg;
+            bg = cfg->cursor_bg;
+            cstyle = CURSOR_SHAPE_BLOCK;
+            ccolor = cfg->cursor_bg;
+          }
         }
       }
 
@@ -857,6 +1007,11 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
       return rc;
   }
 
+  uint64_t layout_gen = mux_layout_generation(mux);
+  bool layout_changed = (layout_gen != r->last_layout_gen);
+
+  const Tab *tab = mux_active_tab(mux);
+  bool overlay_cleared = (r->sw_ptr_dirty > 0 || r->trail_dirty > 0);
   if (r->sw_ptr_dirty > 0) {
     for (int i = 0; i < 2; i++) {
       if (r->sw_ptr_drawn_valid[i])
@@ -874,6 +1029,121 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     r->sw_ptr_dirty--;
   }
 
+  if (r->trail_dirty > 0) {
+    for (int i = 0; i < 2; i++) {
+      if (r->trail_drawn_valid[i])
+        mark_rect_cells_dirty(r, fs, r->trail_drawn_rect[i]);
+    }
+    r->trail_dirty--;
+  }
+
+  /* Track active cursor box and advance Kitty-style cursor trail if enabled. */
+  const Pane *ap = tab ? tab->active_pane : NULL;
+  bool cbox_ok = false;
+  int cbox_row = 0;
+  int cbox_col = 0;
+  int cbox_x1 = 0, cbox_y1 = 0, cbox_x2 = 0, cbox_y2 = 0;
+  if (ap && ap->vt && ap->term_rows > 0 && ap->term_cols > 0) {
+    if (ap->copy.active) {
+      cbox_row = ap->copy.cursor_line + (int)ap->scroll_offset;
+      cbox_col = ap->copy.cursor_col;
+      cbox_ok = true;
+    } else if (ap->cursor_visible && ap->scroll_offset == 0) {
+      VTermPos cp = {0, 0};
+      vterm_state_get_cursorpos(vterm_obtain_state(ap->vt), &cp);
+      cbox_row = cp.row;
+      cbox_col = cp.col;
+      cbox_ok = true;
+    }
+    if (cbox_ok) {
+      if (cbox_row < 0)
+        cbox_row = 0;
+      else if (cbox_row >= ap->term_rows)
+        cbox_row = ap->term_rows - 1;
+      if (cbox_col < 0)
+        cbox_col = 0;
+      else if (cbox_col >= ap->term_cols)
+        cbox_col = ap->term_cols - 1;
+      cbox_x1 = r->metrics.work_x + ap->start_col_px + cbox_col * fs->cell_w;
+      cbox_y1 = r->metrics.work_y + ap->start_row_px + cbox_row * fs->cell_h;
+      cbox_x2 = cbox_x1 + fs->cell_w;
+      cbox_y2 = cbox_y1 + fs->cell_h;
+    }
+  }
+
+  if (cfg->cursor_trail_ms > 0U && cbox_ok) {
+    uint64_t now_ms = monotonic_ms_render();
+    if (r->cursor_pos_valid) {
+      int dr = cbox_row - r->last_cur_row;
+      int dc = cbox_col - r->last_cur_col;
+      int dist = (dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc);
+      if (r->last_cursor_pane != ap || dist >= cfg->cursor_trail_threshold) {
+        if (!r->trail_active) {
+          r->trail_x1 = r->cur_x1;
+          r->trail_y1 = r->cur_y1;
+          r->trail_x2 = r->cur_x2;
+          r->trail_y2 = r->cur_y2;
+        }
+        r->trail_active = true;
+        r->trail_last_ms = now_ms;
+        r->trail_dirty = 2;
+      }
+    }
+    r->cursor_pos_valid = true;
+    r->last_cursor_pane = ap;
+    r->last_cur_row = cbox_row;
+    r->last_cur_col = cbox_col;
+    r->cur_x1 = (float)cbox_x1;
+    r->cur_y1 = (float)cbox_y1;
+    r->cur_x2 = (float)cbox_x2;
+    r->cur_y2 = (float)cbox_y2;
+
+    if (r->trail_active) {
+      float dt = (now_ms > r->trail_last_ms) ? (float)(now_ms - r->trail_last_ms)
+                                             : 16.0f;
+      if (dt > 64.0f)
+        dt = 64.0f;
+      r->trail_last_ms = now_ms;
+
+      float tms = (float)cfg->cursor_trail_ms;
+      float k_fast = dt / (dt + 0.22f * tms);
+      float k_slow = dt / (dt + 0.65f * tms);
+      float kx1 = (r->cur_x1 < r->trail_x1) ? k_fast : k_slow;
+      float kx2 = (r->cur_x2 > r->trail_x2) ? k_fast : k_slow;
+      float ky1 = (r->cur_y1 < r->trail_y1) ? k_fast : k_slow;
+      float ky2 = (r->cur_y2 > r->trail_y2) ? k_fast : k_slow;
+
+      r->trail_x1 += (r->cur_x1 - r->trail_x1) * kx1;
+      r->trail_x2 += (r->cur_x2 - r->trail_x2) * kx2;
+      r->trail_y1 += (r->cur_y1 - r->trail_y1) * ky1;
+      r->trail_y2 += (r->cur_y2 - r->trail_y2) * ky2;
+
+      if (fabs_f(r->cur_x1 - r->trail_x1) < 1.0f &&
+          fabs_f(r->cur_x2 - r->trail_x2) < 1.0f &&
+          fabs_f(r->cur_y1 - r->trail_y1) < 1.0f &&
+          fabs_f(r->cur_y2 - r->trail_y2) < 1.0f) {
+        r->trail_x1 = r->cur_x1;
+        r->trail_y1 = r->cur_y1;
+        r->trail_x2 = r->cur_x2;
+        r->trail_y2 = r->cur_y2;
+        r->trail_active = false;
+        r->trail_dirty = 2;
+      } else {
+        r->trail_dirty = 2;
+      }
+      RenderRect new_trc = {
+          .x1 = (int32_t)r->trail_x1,
+          .y1 = (int32_t)r->trail_y1,
+          .x2 = (int32_t)(r->trail_x2 + 1.0f),
+          .y2 = (int32_t)(r->trail_y2 + 1.0f),
+      };
+      mark_rect_cells_dirty(r, fs, new_trc);
+    }
+  } else if (cfg->cursor_trail_ms == 0U && r->trail_active) {
+    r->trail_active = false;
+    r->trail_dirty = 2;
+  }
+
   bool full_bg_this_frame = false;
   if (r->needs_full_bg > 0) {
     fill_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, 0,
@@ -883,8 +1153,6 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
     full_bg_this_frame = true;
   }
 
-  uint64_t layout_gen = mux_layout_generation(mux);
-  bool layout_changed = (layout_gen != r->last_layout_gen);
   if (layout_changed) {
     r->last_layout_gen = layout_gen;
     r->tabbar_bg_dirty = 2;
@@ -899,7 +1167,7 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
   render_tabbar(r, fb, stride_px, fs, mux, cfg, out_damage, max_damage,
                 &n_damage);
 
-  const Tab *tab = mux_active_tab(mux);
+  bool has_sixels = false;
   if (tab && tab->root) {
     LeafUpdateCtx lctx = {
         .r = r,
@@ -909,6 +1177,7 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
         .multi_pane = (tab_pane_count(tab) > 1),
     };
     layout_foreach_leaf(tab->root, update_leaf_cells_cb, &lctx);
+    layout_foreach_leaf(tab->root, check_pane_sixels_cb, &has_sixels);
   }
 
   int gcols = r->metrics.grid_cols;
@@ -940,7 +1209,7 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
 
       if (c->width_cells > 0) {
         int px_x = r->metrics.work_x + gx * fs->cell_w;
-        draw_cached_cell(r, fb, stride_px, fs, px_x, px_y, c);
+        draw_cached_cell(r, fb, stride_px, fs, cfg, px_x, px_y, c);
         any_cell_drawn = true;
 
         int span_cells = (c->width_cells > 1) ? 2 : 1;
@@ -973,7 +1242,8 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
   }
 
   if (tab && tab->root &&
-      (any_cell_drawn || full_bg_this_frame || layout_changed)) {
+      (any_cell_drawn || full_bg_this_frame || layout_changed ||
+       (has_sixels && overlay_cleared))) {
     SplitDrawCtx dctx = {
         .r = r,
         .fb = fb,
@@ -984,8 +1254,41 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
         .max_damage = max_damage,
         .n_damage = &n_damage,
     };
+    if (has_sixels)
+      layout_foreach_leaf(tab->root, draw_pane_sixels_cb, &dctx);
     layout_foreach_split(tab->root, draw_split_divider_cb, &dctx);
     layout_foreach_leaf(tab->root, draw_pane_scrollbar_cb, &dctx);
+  }
+
+  if (r->trail_active) {
+    int wx1 = r->metrics.work_x;
+    int wy1 = r->metrics.work_y;
+    int wx2 = wx1 + r->metrics.grid_cols * fs->cell_w;
+    int wy2 = wy1 + r->metrics.grid_rows * fs->cell_h;
+    int rx1 = (int)r->trail_x1;
+    int ry1 = (int)r->trail_y1;
+    int rx2 = (int)(r->trail_x2 + 0.5f);
+    int ry2 = (int)(r->trail_y2 + 0.5f);
+    if (rx1 < wx1)
+      rx1 = wx1;
+    if (ry1 < wy1)
+      ry1 = wy1;
+    if (rx2 > wx2)
+      rx2 = wx2;
+    if (ry2 > wy2)
+      ry2 = wy2;
+    if (rx1 < rx2 && ry1 < ry2) {
+      blend_solid_rect(fb, stride_px, (int)r->fb_w, (int)r->fb_h, rx1, ry1, rx2,
+                       ry2, cfg->cursor_bg, 110U);
+      RenderRect trc = {rx1, ry1, rx2, ry2};
+      r->trail_drawn_rect[r->sw_ptr_parity] = trc;
+      r->trail_drawn_valid[r->sw_ptr_parity] = true;
+      emit_damage(out_damage, max_damage, &n_damage, trc);
+    } else {
+      r->trail_drawn_valid[r->sw_ptr_parity] = false;
+    }
+  } else {
+    r->trail_drawn_valid[r->sw_ptr_parity] = false;
   }
 
   if (r->sw_ptr_visible) {

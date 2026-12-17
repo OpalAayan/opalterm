@@ -37,6 +37,7 @@ int pty_resize(Pty *pty, unsigned short rows, unsigned short cols,
 void pty_mark_exited(Pty *pty, int wait_status);
 pid_t pty_child_pid(const Pty *pty);
 int pty_master_fd(const Pty *pty);
+bool pty_is_exited(const Pty *pty);
 bool pty_is_eof(const Pty *pty);
 
 #endif /* OPALTERM_SYS_PTY_H */

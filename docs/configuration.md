@@ -57,6 +57,19 @@ All color keys accept `#RRGGBB`, `0xRRGGBB`, or `0x00RRGGBB`:
 | `natural_scrolling` (alias `natural_scroll`) | Boolean | `false` | Reverse wheel scroll direction (`true`/`false`/`yes`/`no`/`1`/`0`) |
 | `scroll_lines` (alias `mouse_scroll_lines`) | Integer | `[1, 20]`, default `3` | Lines scrolled per wheel detent when not captured by TUI app |
 
+### `[cursor]`
+
+All keys under `[cursor]` are also accepted in `[terminal]` prefixed with `cursor_`:
+
+| Key | Type | Range / Default | Notes |
+|-----|------|-----------------|-------|
+| `shape` (alias `cursor_shape`) | String | `block` | `block`, `underline` (`under`), `beam` (`bar`/`ibeam`/`line`), or `hollow` (`outline`/`box`) |
+| `blink` (alias `cursor_blink`) | Boolean | `true` | Blink live cursor at `blink_interval`; resets solid while typing |
+| `blink_interval` (alias `cursor_blink_interval`) | Unsigned | `0` or `[100, 2000]`, default `530` | Blink half-period in ms (`0` disables blinking) |
+| `thickness` (alias `cursor_thickness`) | Integer | `[1, 4]`, default `2` | Stroke thickness in px for `underline`, `beam`, and `hollow` cursors |
+| `trail` (alias `cursor_trail`) | Unsigned | `[0, 1000]`, default `0` | Kitty-style animated cursor trail decay in ms (`0` disables) |
+| `trail_threshold` (alias `cursor_trail_threshold`) | Integer | `[1, 20]`, default `2` | Minimum Manhattan cell jump distance before starting a cursor trail |
+
 ### `[keybindings]`
 
 Override any multiplexer shortcut cleanly under `[keybindings]` (alias `[keys]`):
@@ -67,4 +80,4 @@ Override any multiplexer shortcut cleanly under `[keybindings]` (alias `[keys]`)
 - Key names: any XKB keysym name (case-insensitive) plus aliases `pgup`/`pgdn`, `up`/`down`/`left`/`right`, `esc`, `enter`, `bs`, `del`, `ins`, `space`, `plus` (`+`), `minus` (`-`), `equal` (`=`), `backslash` (`\`), `bar` (`|`), `slash` (`/`).
 - Shifted punctuation equivalence: combinations with `shift` match both shifted and unshifted symbol pairs (for example `ctrl+shift+\` also matches XKB `ctrl+shift+|`).
 - Note: Setting an action in `[keybindings]` replaces all compiled default bindings for that action; `Ctrl+Alt+F1..F12` VT switching is always kept active.
-- Actions: `new_tab`, `close_pane`, `next_tab`, `prev_tab`, `tab_1`..`tab_9`, `split_v`, `split_h`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `zoom_in`, `zoom_out`, `zoom_reset`, `scroll_up` (`scroll_page_up`), `scroll_down` (`scroll_page_down`), `scroll_line_up`, `scroll_line_down`, `scroll_top`, `scroll_bottom`, `copy_mode`, `copy_yank` (`copy`), `paste`.
+- Actions: `new_tab`, `close_pane`, `close_tab`, `next_tab`, `prev_tab`, `tab_1`..`tab_9`, `split_v`, `split_h`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `zoom_in`, `zoom_out`, `zoom_reset`, `scroll_up` (`scroll_page_up`), `scroll_down` (`scroll_page_down`), `scroll_line_up`, `scroll_line_down`, `scroll_top`, `scroll_bottom`, `copy_mode`, `copy_yank` (`copy`), `paste`.

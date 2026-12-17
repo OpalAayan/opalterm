@@ -20,6 +20,7 @@ typedef struct {
   xkb_keysym_t keysym;
   uint32_t codepoint;
   uint32_t mods;
+  bool is_repeat;
 } InputKeyEvent;
 
 typedef void (*input_key_cb)(const InputKeyEvent *ev, void *userdata);

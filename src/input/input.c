@@ -467,6 +467,7 @@ static void on_repeat_timer(EloopTimer *timer, uint64_t exp, void *userdata) {
   Input *in = userdata;
   if (!in->awake || !in->repeating || !in->on_key)
     return;
+  in->repeat_ev.is_repeat = true;
   in->on_key(&in->repeat_ev, in->cb_userdata);
 }
 
@@ -516,6 +517,7 @@ static void process_key_event(Input *in, uint16_t code, int32_t value) {
       .keysym = sym,
       .codepoint = xkb_keysym_to_utf32(sym),
       .mods = mods,
+      .is_repeat = false,
   };
 
   if (in->on_key) {

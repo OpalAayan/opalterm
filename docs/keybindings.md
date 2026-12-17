@@ -6,7 +6,8 @@
 |---------|--------|
 | `Ctrl+Alt+F1` .. `F12` (or `XF86Switch_VT_1..12`) | Cooperative VT switch via `libseat_switch_session()` |
 | `Ctrl+Shift+T` | Open a new tab |
-| `Ctrl+Shift+W` | Close active pane (or tab/server when last closes) |
+| `Ctrl+Shift+W` | Close active pane (closes active tab when last pane in it closes; exits on last tab) |
+| (config `close_tab`, unbound by default) | Close all splits in the active tab immediately |
 | `Ctrl+Tab` / `Ctrl+PgDn` / `Ctrl+Shift+PgDn` | Next tab |
 | `Ctrl+Shift+Tab` / `Ctrl+PgUp` / `Ctrl+Shift+PgUp` | Previous tab |
 | `Alt+1` .. `Alt+9` | Jump directly to tab `1` .. `9` |

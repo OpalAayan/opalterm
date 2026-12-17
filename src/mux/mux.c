@@ -59,13 +59,68 @@ static void on_vterm_output(const char *s, size_t len, void *user) {
   Pane *pane = user;
   if (!pane || !pane->pty || len == 0)
     return;
+  if (len == 7 && memcmp(s, "\x1b[?1;2c", 7) == 0) {
+    /* Advertise VT220+ (62) with Sixel (;4) support in DA1 reply. */
+    static const char da1_sixel[] = "\x1b[?62;1;2;4c";
+    pty_write(pane->pty, da1_sixel, sizeof(da1_sixel) - 1U);
+    return;
+  }
   pty_write(pane->pty, s, len);
 }
 
+static void pane_clear_live_sixels(Pane *pane) {
+  size_t dst = 0;
+  for (size_t i = 0; i < pane->num_sixels; i++) {
+    PaneSixel *ps = &pane->sixels[i];
+    if (!ps->just_added && ps->anchor_line >= 0 &&
+        ps->altscreen == pane->altscreen) {
+      sixel_image_destroy(ps->img);
+      continue;
+    }
+    pane->sixels[dst++] = *ps;
+  }
+  pane->num_sixels = dst;
+}
+
+static void pane_clear_alt_sixels(Pane *pane) {
+  size_t dst = 0;
+  for (size_t i = 0; i < pane->num_sixels; i++) {
+    PaneSixel *ps = &pane->sixels[i];
+    if (ps->altscreen) {
+      sixel_image_destroy(ps->img);
+      continue;
+    }
+    pane->sixels[dst++] = *ps;
+  }
+  pane->num_sixels = dst;
+}
+
 static int on_vt_damage(VTermRect rect, void *user) {
-  (void)rect;
   Pane *pane = user;
   if (pane) {
+    if (pane->num_sixels > 0 && pane->pending_sixel_newlines == 0 &&
+        pane->vtscreen && rect.start_row <= 0 &&
+        rect.end_row >= pane->term_rows && rect.start_col <= 0 &&
+        rect.end_col >= pane->term_cols) {
+      bool screen_blank = true;
+      for (int r = 0; r < pane->term_rows && screen_blank; r++) {
+        for (int c = 0; c < pane->term_cols; c++) {
+          VTermScreenCell cell;
+          vterm_screen_get_cell(pane->vtscreen, (VTermPos){.row = r, .col = c},
+                                &cell);
+          if (cell.chars[0] != 0 && cell.chars[0] != ' ') {
+            screen_blank = false;
+            break;
+          }
+        }
+      }
+      if (screen_blank) {
+        size_t before = pane->num_sixels;
+        pane_clear_live_sixels(pane);
+        if (pane->num_sixels != before && pane->tab && pane->tab->mux)
+          pane->tab->mux->layout_gen++;
+      }
+    }
     pane->vt_dirty = true;
     mark_pane_render(pane);
   }
@@ -139,7 +194,11 @@ static int on_vt_settermprop(VTermProp prop, VTermValue *val, void *user) {
       pane->scroll_offset = 0;
       pane->copy.active = false;
       pane->copy.selecting = false;
+    } else {
+      pane_clear_alt_sixels(pane);
     }
+    if (pane->tab && pane->tab->mux)
+      pane->tab->mux->layout_gen++;
     break;
   case VTERM_PROP_REVERSE:
     pane->reverse_screen = (val->boolean != 0);
@@ -207,6 +266,27 @@ static int on_vt_sb_pushline(int cols, const VTermScreenCell *cells,
     if (pane->copy.anchor_line < -(int)sb_n)
       pane->copy.anchor_line = -(int)sb_n;
   }
+  if (pane->num_sixels > 0 && pane->tab && pane->tab->mux) {
+    int ch = (pane->tab->mux->cell_h > 0) ? pane->tab->mux->cell_h : 16;
+    int sb_limit = -(int)((pane->tab->mux->cfg &&
+                           pane->tab->mux->cfg->scrollback_lines > 0)
+                              ? pane->tab->mux->cfg->scrollback_lines
+                              : MUX_DEFAULT_SCROLLBACK);
+    size_t dst = 0;
+    for (size_t i = 0; i < pane->num_sixels; i++) {
+      PaneSixel *ps = &pane->sixels[i];
+      if (!ps->altscreen) {
+        ps->anchor_line--;
+        int img_rows = (int)((ps->img->height + (uint32_t)ch - 1U) / (uint32_t)ch);
+        if (ps->anchor_line + img_rows < sb_limit) {
+          sixel_image_destroy(ps->img);
+          continue;
+        }
+      }
+      pane->sixels[dst++] = *ps;
+    }
+    pane->num_sixels = dst;
+  }
   return 1;
 }
 
@@ -235,9 +315,146 @@ static int on_vt_sb_clear(void *user) {
     if (pane->copy.anchor_line < 0)
       pane->copy.anchor_line = 0;
   }
+  {
+    size_t dst = 0;
+    for (size_t i = 0; i < pane->num_sixels; i++) {
+      PaneSixel *ps = &pane->sixels[i];
+      if (ps->anchor_line < 0) {
+        sixel_image_destroy(ps->img);
+        continue;
+      }
+      pane->sixels[dst++] = *ps;
+    }
+    pane->num_sixels = dst;
+  }
   mark_pane_render(pane);
   return 1;
 }
+
+static int on_vt_dcs(const char *command, size_t commandlen,
+                     VTermStringFragment frag, void *user) {
+  Pane *pane = user;
+  if (!pane || !pane->tab || !pane->tab->mux)
+    return 0;
+  Mux *mux = pane->tab->mux;
+
+  if (frag.initial) {
+    if (sixel_is_dcs_command(command, commandlen)) {
+      uint32_t def_bg = mux->cfg ? mux->cfg->default_bg : 0x002E3440U;
+      sixel_decoder_begin(&pane->sixel_dec, command, commandlen, def_bg);
+      pane->sixel_active = true;
+    } else {
+      pane->sixel_active = false;
+      return 0;
+    }
+  }
+
+  if (!pane->sixel_active)
+    return 0;
+
+  if (frag.len > 0U && frag.str)
+    sixel_decoder_feed(&pane->sixel_dec, frag.str, frag.len);
+
+  if (frag.final) {
+    pane->sixel_active = false;
+    SixelImage *img = sixel_decoder_finish(&pane->sixel_dec);
+    if (!img)
+      return 1;
+
+    VTermPos cpos = {0, 0};
+    vterm_state_get_cursorpos(vterm_obtain_state(pane->vt), &cpos);
+
+    if (pane->num_sixels >= SIXEL_MAX_IMAGES_PER_PANE) {
+      sixel_image_destroy(pane->sixels[0].img);
+      memmove(&pane->sixels[0], &pane->sixels[1],
+              (SIXEL_MAX_IMAGES_PER_PANE - 1U) * sizeof(PaneSixel));
+      pane->num_sixels = SIXEL_MAX_IMAGES_PER_PANE - 1U;
+    }
+
+    pane->sixels[pane->num_sixels++] = (PaneSixel){
+        .img = img,
+        .anchor_line = cpos.row,
+        .anchor_col = cpos.col,
+        .altscreen = pane->altscreen,
+        .just_added = true,
+    };
+
+    int ch = (mux->cell_h > 0) ? mux->cell_h : 16;
+    int img_rows = (int)((img->height + (uint32_t)ch - 1U) / (uint32_t)ch);
+    if (img_rows < 1)
+      img_rows = 1;
+    pane->pending_sixel_newlines += img_rows;
+
+    mux->layout_gen++;
+    mux->need_render = true;
+  }
+  return 1;
+}
+
+static int on_vt_csi(const char *leader, const long args[], int argcount,
+                     const char *intermed, char command, void *user) {
+  Pane *pane = user;
+  if (!pane || !pane->pty || !pane->tab || !pane->tab->mux)
+    return 0;
+  Mux *mux = pane->tab->mux;
+  int cw = (mux->cell_w > 0) ? mux->cell_w : 8;
+  int ch = (mux->cell_h > 0) ? mux->cell_h : 16;
+  int pw = pane->term_cols * cw;
+  int ph = pane->term_rows * ch;
+
+  if (leader && strcmp(leader, "?") == 0 && (!intermed || !intermed[0]) &&
+      command == 'S' && argcount >= 2) {
+    long pi = CSI_ARG_IS_MISSING(args[0]) ? 0L : (long)CSI_ARG(args[0]);
+    long pa = CSI_ARG_IS_MISSING(args[1]) ? 0L : (long)CSI_ARG(args[1]);
+    char reply[64];
+    if (pi == 1 && pa >= 1 && pa <= 3) {
+      int n = snprintf(reply, sizeof(reply), "\x1b[?1;0;%uS", SIXEL_MAX_COLORS);
+      if (n > 0)
+        pty_write(pane->pty, reply, (size_t)n);
+      return 1;
+    }
+    if (pi == 2 && pa >= 1 && pa <= 2) {
+      int max_w = (pw > (int)SIXEL_MAX_WIDTH) ? (int)SIXEL_MAX_WIDTH : pw;
+      int max_h = (ph > (int)SIXEL_MAX_HEIGHT) ? (int)SIXEL_MAX_HEIGHT : ph;
+      int n = snprintf(reply, sizeof(reply), "\x1b[?2;0;%d;%dS", max_w, max_h);
+      if (n > 0)
+        pty_write(pane->pty, reply, (size_t)n);
+      return 1;
+    }
+    return 0;
+  }
+
+  if ((!leader || !leader[0]) && (!intermed || !intermed[0]) &&
+      command == 't' && argcount >= 1) {
+    long op = CSI_ARG_IS_MISSING(args[0]) ? 0L : (long)CSI_ARG(args[0]);
+    char reply[64];
+    if (op == 14) {
+      int n = snprintf(reply, sizeof(reply), "\x1b[4;%d;%dt", ph, pw);
+      if (n > 0)
+        pty_write(pane->pty, reply, (size_t)n);
+      return 1;
+    }
+    if (op == 16) {
+      int n = snprintf(reply, sizeof(reply), "\x1b[6;%d;%dt", ch, cw);
+      if (n > 0)
+        pty_write(pane->pty, reply, (size_t)n);
+      return 1;
+    }
+    if (op == 18) {
+      int n = snprintf(reply, sizeof(reply), "\x1b[8;%d;%dt", pane->term_rows,
+                       pane->term_cols);
+      if (n > 0)
+        pty_write(pane->pty, reply, (size_t)n);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static const VTermStateFallbacks k_vt_fallbacks = {
+    .csi = on_vt_csi,
+    .dcs = on_vt_dcs,
+};
 
 static const VTermScreenCallbacks k_vtscreen_cbs = {
     .damage = on_vt_damage,
@@ -251,6 +468,21 @@ static const VTermScreenCallbacks k_vtscreen_cbs = {
     .sb_clear = on_vt_sb_clear,
 };
 
+void mux_flush_sixel_newlines(Pane *pane) {
+  if (!pane || !pane->vt)
+    return;
+  if (pane->pending_sixel_newlines > 0) {
+    int count = pane->pending_sixel_newlines;
+    pane->pending_sixel_newlines = 0;
+    for (int i = 0; i < count; i++)
+      vterm_input_write(pane->vt, "\r\n", 2U);
+    if (pane->vtscreen)
+      vterm_screen_flush_damage(pane->vtscreen);
+  }
+  for (size_t i = 0; i < pane->num_sixels; i++)
+    pane->sixels[i].just_added = false;
+}
+
 static void on_pty_read(Pty *pty, const char *data, size_t len, void *userdata) {
   (void)pty;
   Pane *pane = userdata;
@@ -258,15 +490,21 @@ static void on_pty_read(Pty *pty, const char *data, size_t len, void *userdata) 
     return;
 
   vterm_input_write(pane->vt, data, len);
+  mux_flush_sixel_newlines(pane);
   if (pane->vtscreen)
     vterm_screen_flush_damage(pane->vtscreen);
 
   mark_pane_render(pane);
 }
 
+static void mux_remove_pane(Mux *mux, Tab *tab, Pane *target);
+
 static void on_pty_eof(Pty *pty, void *userdata) {
-  (void)pty;
-  (void)userdata;
+  Pane *pane = userdata;
+  if (!pane || !pane->tab || !pane->tab->mux)
+    return;
+  if (pty_is_exited(pty))
+    mux_remove_pane(pane->tab->mux, pane->tab, pane);
 }
 
 static void pane_destroy(Pane *pane) {
@@ -294,6 +532,10 @@ static void pane_destroy(Pane *pane) {
     scrollback_destroy(pane->scrollback);
     pane->scrollback = NULL;
   }
+  for (size_t i = 0; i < pane->num_sixels; i++)
+    sixel_image_destroy(pane->sixels[i].img);
+  pane->num_sixels = 0;
+  sixel_decoder_reset(&pane->sixel_dec);
   free(pane);
 }
 
@@ -361,16 +603,48 @@ static void tab_set_active_pane(Tab *tab, Pane *next) {
   }
 }
 
+static void remove_empty_tab_locked(Mux *mux, size_t tab_idx) {
+  if (tab_idx < mux->num_tabs) {
+    if (tab_idx + 1U < mux->num_tabs) {
+      memmove(&mux->tabs[tab_idx], &mux->tabs[tab_idx + 1U],
+              (mux->num_tabs - tab_idx - 1U) * sizeof(Tab *));
+    }
+    mux->num_tabs--;
+    if (mux->num_tabs == 0) {
+      mux->active_tab = 0;
+    } else if (tab_idx < mux->active_tab) {
+      mux->active_tab--;
+    } else if (tab_idx == mux->active_tab) {
+      mux->active_tab = (tab_idx > 0) ? (tab_idx - 1U) : 0U;
+      if (mux->active_tab >= mux->num_tabs)
+        mux->active_tab = mux->num_tabs - 1U;
+      Pane *np = mux_active_pane(mux);
+      if (np && np->vt && np->focus_report)
+        vterm_state_focus_in(vterm_obtain_state(np->vt));
+    }
+  }
+  mux->mouse_drag_pane = NULL;
+  mux->vterm_grab_pane = NULL;
+  mux->vterm_grab_btn = 0;
+  mux->layout_gen++;
+  mux->need_render = true;
+  if (mux->num_tabs == 0 && !mux->destroying && mux->on_empty)
+    mux->on_empty(mux->userdata);
+}
+
 static void mux_remove_pane(Mux *mux, Tab *tab, Pane *target) {
   if (!mux || !tab || !target || !target->node)
     return;
 
+  bool was_active_pane = (tab->active_pane == target);
   LayoutNode *surv_leaf = layout_remove(&tab->root, target->node);
   pane_destroy(target);
 
   if (tab->root && surv_leaf) {
-    tab->active_pane = NULL;
-    tab_set_active_pane(tab, (Pane *)surv_leaf->pane);
+    if (was_active_pane) {
+      tab->active_pane = NULL;
+      tab_set_active_pane(tab, (Pane *)surv_leaf->pane);
+    }
     tab_apply_layout(tab);
     mux->layout_gen++;
     mux->need_render = true;
@@ -385,24 +659,7 @@ static void mux_remove_pane(Mux *mux, Tab *tab, Pane *target) {
     }
   }
   free(tab);
-
-  if (tab_idx < mux->num_tabs) {
-    if (tab_idx + 1 < mux->num_tabs) {
-      memmove(&mux->tabs[tab_idx], &mux->tabs[tab_idx + 1],
-              (mux->num_tabs - tab_idx - 1) * sizeof(Tab *));
-    }
-    mux->num_tabs--;
-    if (mux->num_tabs == 0) {
-      mux->active_tab = 0;
-    } else if (mux->active_tab >= mux->num_tabs) {
-      mux->active_tab = mux->num_tabs - 1;
-    }
-  }
-
-  mux->layout_gen++;
-  mux->need_render = true;
-  if (mux->num_tabs == 0 && !mux->destroying && mux->on_empty)
-    mux->on_empty(mux->userdata);
+  remove_empty_tab_locked(mux, tab_idx);
 }
 
 static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
@@ -471,8 +728,13 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
   vterm_screen_enable_altscreen(pane->vtscreen, 1);
   vterm_screen_enable_reflow(pane->vtscreen, true);
   vterm_screen_set_callbacks(pane->vtscreen, &k_vtscreen_cbs, pane);
+  vterm_screen_set_unrecognised_fallbacks(pane->vtscreen, &k_vt_fallbacks, pane);
   vterm_screen_set_damage_merge(pane->vtscreen, VTERM_DAMAGE_ROW);
   vterm_screen_reset(pane->vtscreen, 1);
+  if (mux->cfg) {
+    pane->cursor_shape = mux->cfg->cursor_shape;
+    pane->cursor_blink = mux->cfg->cursor_blink;
+  }
 
   pane->pty = pty_spawn(mux->el, (unsigned short)rows, (unsigned short)cols,
                         (unsigned short)(cols * mux->cell_w),
@@ -570,6 +832,25 @@ void mux_destroy(Mux *mux) {
   free(mux);
 }
 
+static void mux_switch_to_tab(Mux *mux, size_t next_idx) {
+  if (!mux || next_idx >= mux->num_tabs)
+    return;
+  if (mux->active_tab < mux->num_tabs && mux->tabs[mux->active_tab]) {
+    Pane *oldp = mux->tabs[mux->active_tab]->active_pane;
+    if (oldp && oldp->vt && oldp->focus_report)
+      vterm_state_focus_out(vterm_obtain_state(oldp->vt));
+  }
+  mux->active_tab = next_idx;
+  mux->mouse_drag_pane = NULL;
+  mux->vterm_grab_pane = NULL;
+  mux->vterm_grab_btn = 0;
+  Pane *newp = mux->tabs[next_idx] ? mux->tabs[next_idx]->active_pane : NULL;
+  if (newp && newp->vt && newp->focus_report)
+    vterm_state_focus_in(vterm_obtain_state(newp->vt));
+  mux->layout_gen++;
+  mux->need_render = true;
+}
+
 int mux_new_tab(Mux *mux) {
   if (!mux)
     return -EINVAL;
@@ -612,29 +893,24 @@ int mux_new_tab(Mux *mux) {
   tab->active_pane = pane;
   tab_apply_layout(tab);
 
-  mux->tabs[mux->num_tabs] = tab;
-  mux->active_tab = mux->num_tabs;
+  size_t next_idx = mux->num_tabs;
+  mux->tabs[next_idx] = tab;
   mux->num_tabs++;
-  mux->layout_gen++;
-  mux->need_render = true;
+  mux_switch_to_tab(mux, next_idx);
   return 0;
 }
 
 int mux_next_tab(Mux *mux) {
   if (!mux || mux->num_tabs == 0)
     return -EINVAL;
-  mux->active_tab = (mux->active_tab + 1U) % mux->num_tabs;
-  mux->layout_gen++;
-  mux->need_render = true;
+  mux_switch_to_tab(mux, (mux->active_tab + 1U) % mux->num_tabs);
   return 0;
 }
 
 int mux_prev_tab(Mux *mux) {
   if (!mux || mux->num_tabs == 0)
     return -EINVAL;
-  mux->active_tab = (mux->active_tab + mux->num_tabs - 1U) % mux->num_tabs;
-  mux->layout_gen++;
-  mux->need_render = true;
+  mux_switch_to_tab(mux, (mux->active_tab + mux->num_tabs - 1U) % mux->num_tabs);
   return 0;
 }
 
@@ -643,12 +919,7 @@ int mux_select_tab(Mux *mux, size_t index) {
     return -EINVAL;
   if (mux->active_tab == index)
     return 0;
-  mux->active_tab = index;
-  mux->mouse_drag_pane = NULL;
-  mux->vterm_grab_pane = NULL;
-  mux->vterm_grab_btn = 0;
-  mux->layout_gen++;
-  mux->need_render = true;
+  mux_switch_to_tab(mux, index);
   return 0;
 }
 
@@ -735,6 +1006,19 @@ int mux_close_active_pane(Mux *mux) {
   if (!tab || !tab->active_pane)
     return -EINVAL;
   mux_remove_pane(mux, tab, tab->active_pane);
+  return 0;
+}
+
+int mux_close_active_tab(Mux *mux) {
+  if (!mux || mux->num_tabs == 0 || mux->active_tab >= mux->num_tabs)
+    return -EINVAL;
+  size_t tab_idx = mux->active_tab;
+  Tab *tab = mux->tabs[tab_idx];
+  if (tab) {
+    layout_destroy(tab->root, layout_free_pane_cb, NULL);
+    free(tab);
+  }
+  remove_empty_tab_locked(mux, tab_idx);
   return 0;
 }
 

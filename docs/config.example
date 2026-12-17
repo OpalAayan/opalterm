@@ -42,6 +42,20 @@ natural_scrolling = false
 # Scrollback lines per wheel detent [1, 20]
 scroll_lines      = 3
 
+[cursor]
+# Cursor shape: block | underline | beam | hollow
+shape             = block
+# Enable blinking cursor (resets solid on keypress)
+blink             = true
+# Blink interval in milliseconds (0 disables blinking, otherwise [100, 2000])
+blink_interval    = 530
+# Thickness in pixels for underline, beam, and hollow cursor shapes [1, 4]
+thickness         = 2
+# Kitty-style smooth cursor jump trail decay in ms (0 disables, max 1000)
+trail             = 0
+# Minimum Manhattan cell distance before triggering a cursor trail [1, 20]
+trail_threshold   = 2
+
 [keybindings]
 # Customize any shortcut (comma-separated combos allowed, or "none" to unbind).
 # Overriding an action replaces its compiled default for that action.
@@ -53,6 +67,7 @@ scroll_lines      = 3
 # Full action list with compiled defaults:
 # new_tab          = ctrl+shift+t
 # close_pane       = ctrl+shift+w
+# close_tab        = none (optional; closes all splits in the active tab)
 # next_tab         = ctrl+shift+page_down, ctrl+tab, ctrl+page_down
 # prev_tab         = ctrl+shift+page_up, ctrl+shift+tab, ctrl+page_up
 # split_v          = ctrl+shift+bar, ctrl+shift+backslash

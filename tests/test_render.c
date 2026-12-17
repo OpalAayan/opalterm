@@ -199,6 +199,92 @@ int main(void) {
          0);
   assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
 
+  /* Phase 6C: 4 cursor shapes (beam, hollow, underline), blink, Sixel blit, trail */
+  pane = mux_active_pane(mux);
+  vterm_input_write(pane->vt, "\x1b[2J\x1b[H", 7);
+  vterm_screen_flush_damage(pane->vtscreen);
+
+  pane->cursor_shape = CURSOR_SHAPE_HOLLOW;
+  pane->cursor_blink = true;
+  render_set_cursor_blink_phase(r, true);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  int cx0 = tm_sb.work_x + pane->start_col_px;
+  int cy0 = tm_sb.work_y + pane->start_row_px;
+  assert(buf[0][(size_t)cy0 * stride_px + (size_t)cx0] == cfg.cursor_bg);
+  assert(buf[0][(size_t)(cy0 + fs.cell_h / 2) * stride_px +
+                (size_t)(cx0 + fs.cell_w / 2)] == cfg.default_bg);
+
+  /* Blink phase off hides live cursor cleanly */
+  render_set_cursor_blink_phase(r, false);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  assert(buf[0][(size_t)cy0 * stride_px + (size_t)cx0] == cfg.default_bg);
+  render_set_cursor_blink_phase(r, true);
+
+  /* Beam & underline cursor shapes */
+  pane->cursor_shape = CURSOR_SHAPE_BEAM;
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(buf[0][(size_t)(cy0 + fs.cell_h / 2) * stride_px + (size_t)cx0] ==
+         cfg.cursor_bg);
+
+  pane->cursor_shape = CURSOR_SHAPE_UNDERLINE;
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(buf[0][(size_t)(cy0 + fs.cell_h - 1) * stride_px + (size_t)cx0] ==
+         cfg.cursor_bg);
+
+  /* Inline Sixel blitting + scrollback shift */
+  vterm_input_write(pane->vt, "\x1b[2J\x1b[H", 7);
+  const char *sx_red = "\x1bP0;1;0q\"1;1;12;12#1;2;100;0;0!12~-!12~\x1b\\";
+  vterm_input_write(pane->vt, sx_red, strlen(sx_red));
+  mux_flush_sixel_newlines(pane);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+  assert(buf[0][(size_t)(cy0 + 2) * stride_px + (size_t)(cx0 + 2)] ==
+         0x00FF0000U);
+
+  /* Kitty-style cursor trail activation and clean convergence */
+  cfg.cursor_trail_ms = 120;
+  cfg.cursor_trail_threshold = 2;
+  vterm_input_write(pane->vt, "\x1b[2J\x1b[1;1H", 10);
+  vterm_screen_flush_damage(pane->vtscreen);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_frame(r, buf[1], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+
+  vterm_input_write(pane->vt, "\x1b[1;20H", 7);
+  vterm_screen_flush_damage(pane->vtscreen);
+  assert(render_frame(r, buf[0], stride_px, &fs, mux, &cfg, dmg, 64, &n_dmg) ==
+         0);
+  assert(render_needs_anim_tick(r));
+  int parity = 1;
+  for (int iter = 0; iter < 64 && (render_needs_anim_tick(r) ||
+                                   render_has_dirty(r));
+       iter++) {
+    assert(render_frame(r, buf[parity], stride_px, &fs, mux, &cfg, dmg, 64,
+                        &n_dmg) == 0);
+    parity ^= 1;
+  }
+  assert(!render_needs_anim_tick(r));
+  assert(!render_has_dirty(r));
+  assert(memcmp(buf[0], buf[1], buf_pixels * sizeof(uint32_t)) == 0);
+
   render_destroy(r);
   mux_destroy(mux);
   eloop_destroy(el);

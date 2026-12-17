@@ -62,7 +62,7 @@ int main(void) {
   assert(cfg.tabbar_active == 0x007aa2f7U);
   assert(cfg.border_color == 0x00565f89U);
 
-  /* [mouse] and [keybindings] parsing + clamping */
+  /* [mouse], [cursor], and [keybindings] parsing + clamping */
   f = fopen(cfg_path, "w");
   assert(f != NULL);
   fprintf(f,
@@ -70,6 +70,13 @@ int main(void) {
           "enabled = false\n"
           "natural_scrolling = yes\n"
           "scroll_lines = 99\n"
+          "[cursor]\n"
+          "shape = hollow\n"
+          "blink = true\n"
+          "blink_interval = 450\n"
+          "thickness = 3\n"
+          "trail = 180\n"
+          "trail_threshold = 4\n"
           "[keybindings]\n"
           "new_tab = ctrl+t\n"
           "split_v = ctrl+l\n"
@@ -80,6 +87,12 @@ int main(void) {
   assert(!cfg.mouse_enabled);
   assert(cfg.natural_scrolling);
   assert(cfg.mouse_scroll_lines == 20);
+  assert(cfg.cursor_shape == CURSOR_SHAPE_HOLLOW);
+  assert(cfg.cursor_blink);
+  assert(cfg.cursor_blink_ms == 450U);
+  assert(cfg.cursor_thickness == 3);
+  assert(cfg.cursor_trail_ms == 180U);
+  assert(cfg.cursor_trail_threshold == 4);
   int param = 0;
   InputKeyEvent kev = {.keysym = XKB_KEY_t, .mods = INPUT_MOD_CTRL};
   assert(keymap_match_table(&cfg.keybinds, &kev, &param) == KEY_ACTION_NEW_TAB);

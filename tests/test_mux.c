@@ -486,6 +486,96 @@ int main(void) {
   /* Close split pane back to 1 */
   assert(mux_close_active_pane(ctx.mux) == 0);
 
+  /* Regression: closing middle tab (4 of 6) closes active tab 4, keeps tab 6,
+   * focuses tab 3, and adjusts active_tab cleanly when a left tab exits. */
+  vterm_input_write(mux_active_pane(ctx.mux)->vt, "\x1b]2;TAB_1\x07", 10);
+  for (int i = 2; i <= 6; i++) {
+    assert(mux_new_tab(ctx.mux) == 0);
+    char tseq[32];
+    int n = snprintf(tseq, sizeof(tseq), "\x1b]2;TAB_%d\x07", i);
+    vterm_input_write(mux_active_pane(ctx.mux)->vt, tseq, (size_t)n);
+  }
+  assert(mux_tab_count(ctx.mux) == 6);
+  assert(mux_select_tab(ctx.mux, 3) == 0); /* TAB_4 */
+  assert(strcmp(mux_active_pane(ctx.mux)->title, "TAB_4") == 0);
+  assert(mux_close_active_pane(ctx.mux) == 0);
+  assert(mux_tab_count(ctx.mux) == 5);
+  assert(mux_active_tab_index(ctx.mux) == 2);
+  assert(strcmp(mux_active_pane(ctx.mux)->title, "TAB_3") == 0);
+  const char *expected_titles[5] = {"TAB_1", "TAB_2", "TAB_3", "TAB_5", "TAB_6"};
+  for (size_t i = 0; i < 5; i++) {
+    const Tab *ti = mux_get_tab(ctx.mux, i);
+    assert(ti && ti->active_pane &&
+           strcmp(ti->active_pane->title, expected_titles[i]) == 0);
+  }
+
+  /* Select TAB_5 (idx 3), exit TAB_1's child in background -> focus stays TAB_5 */
+  assert(mux_select_tab(ctx.mux, 3) == 0);
+  assert(strcmp(mux_active_pane(ctx.mux)->title, "TAB_5") == 0);
+  const Tab *t0 = mux_get_tab(ctx.mux, 0);
+  assert(t0 && t0->active_pane && t0->active_pane->pty);
+  assert(pty_write(t0->active_pane->pty, "exit\n", 5) == 0);
+  tpred.expected_tabs = 4;
+  pump_until(el, tab_count_is, &tpred, 2000);
+  assert(mux_tab_count(ctx.mux) == 4);
+  assert(strcmp(mux_active_pane(ctx.mux)->title, "TAB_5") == 0);
+
+  /* Close active multi-pane tab in one call with mux_close_active_tab */
+  assert(mux_split_v(ctx.mux) == 0);
+  assert(tab_pane_count(mux_active_tab(ctx.mux)) == 2);
+  assert(mux_close_active_tab(ctx.mux) == 0);
+  assert(mux_tab_count(ctx.mux) == 3);
+  while (mux_tab_count(ctx.mux) > 1)
+    assert(mux_close_active_tab(ctx.mux) == 0);
+  assert(mux_tab_count(ctx.mux) == 1);
+
+  /* Sixel DCS storage, scrollback shift, clear removal, DA1/XTSMGRAPHICS/XTWINOPS */
+  p0 = mux_active_pane(ctx.mux);
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  const char *sx = "\x1bP0;1;0q\"1;1;8;12#1;2;100;0;0!8~-!8~\x1b\\";
+  vterm_input_write(p0->vt, sx, strlen(sx));
+  mux_flush_sixel_newlines(p0);
+  assert(p0->num_sixels == 1 && p0->sixels[0].img->width == 8U &&
+         p0->sixels[0].img->height == 12U);
+  int orig_line = p0->sixels[0].anchor_line;
+  for (int i = 0; i < 30; i++)
+    vterm_input_write(p0->vt, "scroll_push\r\n", 13);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(p0->sixels[0].anchor_line < orig_line);
+
+  /* Place fresh live sixel and verify clear (\x1b[2J) removes only live ones */
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  vterm_input_write(p0->vt, sx, strlen(sx));
+  mux_flush_sixel_newlines(p0);
+  assert(p0->num_sixels == 2 && p0->sixels[1].anchor_line >= 0);
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  vterm_screen_flush_damage(p0->vtscreen);
+  assert(p0->num_sixels == 1 && p0->sixels[0].anchor_line < 0);
+
+  /* DA1, XTSMGRAPHICS, XTWINOPS replies echoed via sh cat-like loop */
+  const char *qloop =
+      "stty raw -echo; printf 'QREADY\\n'; "
+      "dd bs=1 count=33 2>/dev/null | tr '\\033' 'E'\n";
+  assert(mux_feed_input(ctx.mux, qloop, strlen(qloop)) == 0);
+  ScreenPredCtx qpred = {
+      .vts = p0->vtscreen,
+      .rows = p0->term_rows,
+      .cols = p0->term_cols,
+      .needle = "QREADY",
+  };
+  pump_until(el, screen_has_needle, &qpred, 2000);
+  assert(screen_has_needle(&qpred));
+  const char *queries = "\x1b[c\x1b[?1;1;0S\x1b[16t";
+  vterm_input_write(p0->vt, queries, strlen(queries));
+  ScreenPredCtx da1_pred = {
+      .vts = p0->vtscreen,
+      .rows = p0->term_rows,
+      .cols = p0->term_cols,
+      .needle = "E[?62;1;2;4cE[?1;0;256SE[6;20;10t",
+  };
+  pump_until(el, screen_has_needle, &da1_pred, 2000);
+  assert(screen_has_needle(&da1_pred));
+
   /* Close final tab */
   assert(mux_close_active_pane(ctx.mux) == 0);
   assert(ctx.empty_called);

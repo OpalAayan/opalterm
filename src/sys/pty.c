@@ -417,4 +417,5 @@ void pty_mark_exited(Pty *pty, int wait_status) {
 
 pid_t pty_child_pid(const Pty *pty) { return pty ? pty->child_pid : -1; }
 int pty_master_fd(const Pty *pty) { return pty ? pty->master_fd : -1; }
+bool pty_is_exited(const Pty *pty) { return pty && pty->child_exited; }
 bool pty_is_eof(const Pty *pty) { return !pty || pty->eof_notified; }

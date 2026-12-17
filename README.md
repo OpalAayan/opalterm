@@ -6,7 +6,7 @@ Minimal, rootless KMS/DRM terminal multiplexer written in modular C11. Renders d
 
 - **Rootless Seat & Input Isolation**: `libseat` (`logind`/`seatd`) opens `/dev/dri/card*` and `/dev/input/event*` unprivileged (no SUID, no `EVIOCGRAB`), handles `KD_GRAPHICS` / `K_OFF` cleanly on VT switches, and supports `libudev` keyboard/pointer hotplug, `timerfd` key repeat, configurable `[keybindings]`, and `libxkbcommon`.
 - **Double-Buffered Atomic DRM & HW Cursor**: `drmModeAddFB2(DRM_FORMAT_XRGB8888)`, Atomic KMS commits with `FB_DAMAGE_CLIPS` (falling back to legacy `drmModePageFlip` / `drmModeSetCrtc`), zero-redraw DRM hardware cursor plane (`drmModeSetCursor2` + software fallback), monitor hotplug reprobing (`udev` DRM change -> reflow split tree -> `TIOCSWINSZ`), and idle DPMS blanking.
-- **Fast Cached Renderer**: O(1) 4096-entry LRU glyph cache, Fontconfig regular/bold/italic/bold-italic + Nerd Font fallback loading, 2-frame dirty-cell diffing, divisionless SWAR alpha blending, merged damage rectangles, dim inactive panes, scrollback scrollbar thumb, and cursor styles (`block`, `underline`, `bar`).
+- **Fast Cached Renderer & Inline Sixels**: O(1) 4096-entry LRU glyph cache, Fontconfig regular/bold/italic/bold-italic + Nerd Font fallback loading, 2-frame dirty-cell diffing, divisionless SWAR alpha blending, native streaming Sixel inline images (`DA1 ;4`, `XTSMGRAPHICS`, `XTWINOPS`), scrollback scrollbar thumb, and configurable cursor shapes (`block`, `underline`, `beam`, `hollow`) + blink + optional Kitty-style cursor trail.
 - **Full `libvterm` Multiplexer**: Wired `vterm_output_set_callback`, scrollback ring (`10000` lines default), altscreen + reflow, dynamic tabs (`Alt+1..9` & clickable tab bar), recursive V/H binary split trees (`LayoutNode`), native mouse/wheel scrollback + drag-copy + middle-click paste + TUI mouse forwarding (`Shift` bypass), keyboard copy mode with `/` / `n` / `N` search + UTF-8 clipboard, and `--run-gui` handoff.
 - **Hardened & Leak-Checked**: Peer-credential (`SO_PEERCRED`) Unix IPC under `0700` `$XDG_RUNTIME_DIR`, sanitized PTY environment, C11 strict warnings (`-Wall -Wextra -Wpedantic -Wshadow -Wconversion`), PIE/RELRO/NOW hardening, and ASan+UBSan+LSan test coverage.
 
@@ -52,7 +52,7 @@ Additional development targets:
 
 ```sh
 make asan                       # Build ASan/UBSan instrumented binary (build/opalterm-asan)
-make test                       # Run all 14 ASan+UBSan+LSan unit & stress tests
+make test                       # Run all 15 ASan+UBSan+LSan unit & stress tests
 make stress                     # Run stress suite under ASan+UBSan+LSan
 make valgrind                   # Run debug tests under Valgrind (when installed)
 make help                       # Show all targets and flag defaults
@@ -85,7 +85,7 @@ opalterm --run-gui <cmd...>     # Suspend DRM/input, launch Wayland/X compositor
 
 ## Configuration
 
-Copy [docs/config.example](docs/config.example) to `~/.config/opalterm/config` (or `~/.config/opalterm/config.ini` or `/etc/opalterm/config`) to customize font family (`FiraCode Nerd Font Mono` by default), size, padding, line spacing, scrollback depth, idle DPMS timeout, colors, `[mouse]` settings, and `[keybindings]`.
+Copy [docs/config.example](docs/config.example) to `~/.config/opalterm/config` (or `~/.config/opalterm/config.ini` or `/etc/opalterm/config`) to customize font family (`FiraCode Nerd Font Mono` by default), size, padding, line spacing, scrollback depth, idle DPMS timeout, colors, `[cursor]` (`shape`, `blink`, `trail`), `[mouse]` settings, and `[keybindings]`.
 
 ## Documentation
 

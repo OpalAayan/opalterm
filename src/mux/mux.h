@@ -7,6 +7,7 @@
 #include "mux/layout.h"
 #include "mux/scrollback.h"
 #include "sys/pty.h"
+#include "video/sixel.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -18,6 +19,14 @@ typedef struct Tab Tab;
 typedef struct Pane Pane;
 
 typedef void (*mux_empty_cb)(void *userdata);
+
+typedef struct {
+  SixelImage *img;
+  int anchor_line;
+  int anchor_col;
+  bool altscreen;
+  bool just_added;
+} PaneSixel;
 
 typedef struct {
   bool active;
@@ -71,6 +80,11 @@ struct Pane {
   size_t scroll_offset;
   PaneCopyMode copy;
   PaneMouseSel mouse_sel;
+  SixelDecoder sixel_dec;
+  bool sixel_active;
+  int pending_sixel_newlines;
+  PaneSixel sixels[SIXEL_MAX_IMAGES_PER_PANE];
+  size_t num_sixels;
   bool vt_dirty;
 
   Tab *tab;
@@ -99,6 +113,7 @@ int mux_split_h(Mux *mux);
 int mux_focus_dir(Mux *mux, MuxDir dir);
 int mux_resize_pane(Mux *mux, MuxDir dir);
 int mux_close_active_pane(Mux *mux);
+int mux_close_active_tab(Mux *mux);
 int mux_resize(Mux *mux, uint32_t screen_w, uint32_t screen_h, int cell_w,
                int cell_h);
 
@@ -115,6 +130,7 @@ const char *mux_clipboard(const Mux *mux, size_t *out_len);
 int mux_set_clipboard(Mux *mux, const char *utf8, size_t len);
 
 int mux_feed_input(Mux *mux, const char *data, size_t len);
+void mux_flush_sixel_newlines(Pane *pane);
 void mux_handle_key(Mux *mux, const InputKeyEvent *ev);
 void mux_handle_pointer(Mux *mux, const InputPointerEvent *ev);
 void mux_handle_child_exit(Mux *mux, pid_t pid, int wait_status);

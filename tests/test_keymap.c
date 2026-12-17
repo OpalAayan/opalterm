@@ -230,6 +230,16 @@ static void test_custom_keybind_table(void) {
                        .mods = INPUT_MOD_CTRL | INPUT_MOD_ALT};
   assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_VT_SWITCH &&
          param == 2);
+
+  /* close_tab action mapping & custom override */
+  KeyAction parsed_act = KEY_ACTION_NONE;
+  assert(keymap_action_from_name("close_tab", &parsed_act, &param) &&
+         parsed_act == KEY_ACTION_CLOSE_TAB);
+  assert(keymap_table_override(&tbl, KEY_ACTION_CLOSE_TAB, 0, "ctrl+shift+q") ==
+         0);
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Q,
+                       .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_CLOSE_TAB);
 }
 
 int main(void) {

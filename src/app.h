@@ -7,6 +7,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef enum {
+  CURSOR_SHAPE_BLOCK = 1,
+  CURSOR_SHAPE_UNDERLINE = 2,
+  CURSOR_SHAPE_BEAM = 3,
+  CURSOR_SHAPE_HOLLOW = 4,
+} CursorShape;
+
 typedef struct {
   int font_size;
   const char *font_family;
@@ -19,6 +26,12 @@ typedef struct {
   bool mouse_enabled;
   bool natural_scrolling;
   int mouse_scroll_lines;
+  int cursor_shape;
+  bool cursor_blink;
+  unsigned int cursor_blink_ms;
+  int cursor_thickness;
+  unsigned int cursor_trail_ms;
+  int cursor_trail_threshold;
   uint32_t default_bg;
   uint32_t default_fg;
   uint32_t cursor_bg;
@@ -55,6 +68,12 @@ static inline AppConfig app_config_defaults(void) {
       .mouse_enabled = true,
       .natural_scrolling = false,
       .mouse_scroll_lines = 3,
+      .cursor_shape = CURSOR_SHAPE_BLOCK,
+      .cursor_blink = true,
+      .cursor_blink_ms = 530,
+      .cursor_thickness = 2,
+      .cursor_trail_ms = 0,
+      .cursor_trail_threshold = 2,
       .default_bg = 0x002E3440,
       .default_fg = 0x00D8DEE9,
       .cursor_bg = 0x00D8DEE9,

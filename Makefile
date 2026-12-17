@@ -60,6 +60,7 @@ CORE_SRCS := \
 	src/video/drm.c \
 	src/video/font.c \
 	src/video/render.c \
+	src/video/sixel.c \
 	src/mux/layout.c \
 	src/mux/scrollback.c \
 	src/mux/mux.c \
@@ -81,6 +82,7 @@ TEST_LIB_SRCS := \
 	src/input/keymap.c \
 	src/video/font.c \
 	src/video/render.c \
+	src/video/sixel.c \
 	src/mux/layout.c \
 	src/mux/scrollback.c \
 	src/mux/mux.c \
@@ -102,6 +104,7 @@ TEST_BINS := \
 	build/tests/test_input \
 	build/tests/test_font \
 	build/tests/test_render \
+	build/tests/test_sixel \
 	build/tests/test_stress
 
 VG_BINS := $(patsubst build/tests/%,build/vg/tests/%,$(TEST_BINS))
