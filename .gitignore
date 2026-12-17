@@ -5,6 +5,7 @@ build/
 # Object and dependency files
 *.o
 *.d
+!*.d/
 
 # Logs
 *.log
