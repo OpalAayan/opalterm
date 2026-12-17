@@ -143,9 +143,82 @@ static void test_flood_fairness(void) {
   eloop_destroy(el);
 }
 
+static void test_cwd_and_shell_integration(void) {
+  Eloop *el = eloop_create();
+  assert(el != NULL);
+
+  PtyTestCtx ctx = {.el = el};
+  eloop_set_child_cb(el, on_child_exit, &ctx);
+
+  /* Case A: cwd=NULL must fall back to home ("/tmp"), not parent's cwd */
+  const char *const argv_a[] = {
+      "/bin/sh", "-c",
+      "printf \"PWD=%s|PROG=%s|SI=%s|XDG=%s|INJ=%s\\n\" "
+      "\"$(pwd -P)\" \"$TERM_PROGRAM\" \"$OPALTERM_SHELL_INTEGRATION\" "
+      "\"$XDG_DATA_DIRS\" \"$OPALTERM_INJECTED_XDG_DIR\"",
+      NULL};
+  PtySpawnOpts opts_a = {
+      .uid = getuid(),
+      .gid = getgid(),
+      .user = "test",
+      .home = "/tmp",
+      .shell = "/bin/sh",
+      .cwd = NULL,
+      .shell_integration = "enabled",
+      .datadir = "/usr/local/share/opalterm",
+      .argv = argv_a,
+  };
+  ctx.pty = pty_spawn(el, 24, 80, 640, 480, &opts_a, on_pty_read, on_pty_eof,
+                      &ctx);
+  assert(ctx.pty != NULL);
+  assert(eloop_run(el) == 0);
+  assert(strstr(ctx.output, "PWD=/tmp|") != NULL);
+  assert(strstr(ctx.output, "PROG=opalterm|") != NULL);
+  assert(strstr(ctx.output, "SI=enabled|") != NULL);
+  assert(strstr(ctx.output, "XDG=/usr/local/share/opalterm/shell-integration:") !=
+         NULL);
+  assert(strstr(ctx.output, "INJ=/usr/local/share/opalterm/shell-integration") !=
+         NULL);
+  pty_destroy(ctx.pty);
+  eloop_destroy(el);
+
+  /* Case B: explicit cwd="/var/tmp" + shell_integration="disabled" */
+  el = eloop_create();
+  assert(el != NULL);
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.el = el;
+  eloop_set_child_cb(el, on_child_exit, &ctx);
+  const char *const argv_b[] = {
+      "/bin/sh", "-c",
+      "printf \"PWD=%s|SI=%s\\n\" \"$(pwd -P)\" \"$OPALTERM_SHELL_INTEGRATION\"",
+      NULL};
+  PtySpawnOpts opts_b = {
+      .uid = getuid(),
+      .gid = getgid(),
+      .user = "test",
+      .home = "/tmp",
+      .shell = "/bin/sh",
+      .cwd = "/var/tmp",
+      .shell_integration = "disabled",
+      .datadir = "/usr/local/share/opalterm",
+      .argv = argv_b,
+  };
+  ctx.pty = pty_spawn(el, 24, 80, 640, 480, &opts_b, on_pty_read, on_pty_eof,
+                      &ctx);
+  assert(ctx.pty != NULL);
+  assert(eloop_run(el) == 0);
+  assert(strstr(ctx.output, "PWD=/var/tmp|") != NULL);
+  assert(strstr(ctx.output, "|SI=\r\n") != NULL ||
+         strstr(ctx.output, "|SI=\n") != NULL);
+  pty_destroy(ctx.pty);
+
+  eloop_destroy(el);
+}
+
 int main(void) {
   test_env_and_fd_isolation();
   test_flood_fairness();
+  test_cwd_and_shell_integration();
   printf("test_pty: PASS\n");
   return 0;
 }

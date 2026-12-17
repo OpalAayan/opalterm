@@ -458,7 +458,7 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
     if (tab && tab->root)
       layout_foreach_leaf(tab->root, check_bell_cb, &has_bell);
 
-    char label[48];
+    char label[96];
     int len = mux_format_tab_label(tab, t, label, sizeof(label));
     if (len <= 0)
       continue;
@@ -468,9 +468,12 @@ static void render_tabbar(Renderer *r, uint32_t *fb, uint32_t stride_px,
     if (has_bell && !is_act)
       fg = cfg->tabbar_active;
 
-    for (int k = 0; k < len && col < tab_cols_limit; k++) {
+    size_t lpos = 0;
+    uint32_t cp = 0;
+    while (col < tab_cols_limit &&
+           mux_utf8_next(label, (size_t)len, &lpos, &cp)) {
       CachedCell next = {
-          .cp = (uint32_t)(unsigned char)label[k],
+          .cp = cp,
           .fg = fg,
           .bg = bg,
           .width_cells = 1,

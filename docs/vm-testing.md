@@ -78,6 +78,10 @@ Run each scenario inside the live `opalterm` session:
    - Render Sixel images directly in `opalterm` (`fastfetch --logo-type sixel`, `chafa -f sixel <img.png>`, `img2sixel`, `lsix`, or `yazi`), verify clipping inside split panes, scrollback upward shift (`Shift+PgUp` / wheel), and clearing on `clear`.
    - Test `[cursor]` options (`shape = beam` / `hollow` / `underline` / `block`, `blink = true`, `blink_interval = 530`, `thickness = 2`, `trail = 180`), and confirm middle-tab close (`4` out of `6`) closes the focused tab rather than the last tab.
 
+10. **Default `$HOME` CWD, Configured Shell & Shell Integration**:
+    - Launch `opalterm` from any subdirectory (e.g. `~/GitTest/opalterm`) and open new tabs/splits: confirm each new shell starts in `$HOME` (or `working_dir = active` follows `OSC 7` directory changes across commands).
+    - With `shell = /usr/bin/fish` and `shell_integration = enabled`, confirm `env | grep OPALTERM` shows `OPALTERM_SHELL_INTEGRATION`, `Alt+Up`/`Alt+Down` jumps between command prompts, and exiting `nvim` restores your configured cursor shape (`block`/`hollow`/`beam`/`underline`).
+
 ## 4. Inspect Runtime Logs
 
 ```sh

@@ -216,6 +216,44 @@ static void apply_kv(AppConfig *cfg, const char *section, const char *key,
     return;
   }
 
+  if ((sec_term || sec_empty) && strcmp(key, "shell") == 0) {
+    strip_quotes(val);
+    if (val[0] == '\0' || strcasecmp(val, "auto") == 0)
+      cfg->shell[0] = '\0';
+    else
+      snprintf(cfg->shell, sizeof(cfg->shell), "%s", val);
+    return;
+  }
+
+  if ((sec_term || sec_empty) &&
+      (strcmp(key, "working_dir") == 0 || strcmp(key, "cwd") == 0)) {
+    strip_quotes(val);
+    if (strcasecmp(val, "home") == 0 || strcmp(val, "~") == 0) {
+      snprintf(cfg->working_dir, sizeof(cfg->working_dir), "home");
+    } else if (strcasecmp(val, "active") == 0 ||
+               strcasecmp(val, "inherit") == 0) {
+      snprintf(cfg->working_dir, sizeof(cfg->working_dir), "active");
+    } else if (val[0] == '/') {
+      snprintf(cfg->working_dir, sizeof(cfg->working_dir), "%s", val);
+    } else {
+      LOG_WARN("config line %d: invalid working_dir '%s'\n", line_no, val);
+    }
+    return;
+  }
+
+  if ((sec_term || sec_empty) && strcmp(key, "shell_integration") == 0) {
+    strip_quotes(val);
+    for (size_t i = 0; val[i]; i++)
+      val[i] = (char)tolower((unsigned char)val[i]);
+    if (val[0] == '\0')
+      snprintf(cfg->shell_integration, sizeof(cfg->shell_integration),
+               "enabled");
+    else
+      snprintf(cfg->shell_integration, sizeof(cfg->shell_integration), "%s",
+               val);
+    return;
+  }
+
   if (sec_colors || sec_empty) {
     uint32_t *target = NULL;
     if (strcmp(key, "background") == 0 || strcmp(key, "default_bg") == 0)

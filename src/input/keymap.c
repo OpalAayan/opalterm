@@ -237,6 +237,8 @@ void keymap_table_defaults(KeyBindTable *tbl) {
     add_bind(tbl, INPUT_MOD_ALT, (xkb_keysym_t)(XKB_KEY_1 + i),
              KEY_ACTION_TAB_SELECT, i + 1);
   }
+  add_bind(tbl, INPUT_MOD_ALT, XKB_KEY_Up, KEY_ACTION_PROMPT_PREV, 0);
+  add_bind(tbl, INPUT_MOD_ALT, XKB_KEY_Down, KEY_ACTION_PROMPT_NEXT, 0);
 }
 
 bool keymap_action_from_name(const char *name, KeyAction *out_action,
@@ -278,6 +280,8 @@ bool keymap_action_from_name(const char *name, KeyAction *out_action,
       {"resize_right", KEY_ACTION_RESIZE_RIGHT},
       {"resize_up", KEY_ACTION_RESIZE_UP},
       {"resize_down", KEY_ACTION_RESIZE_DOWN},
+      {"prompt_prev", KEY_ACTION_PROMPT_PREV},
+      {"prompt_next", KEY_ACTION_PROMPT_NEXT},
   };
 
   for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {

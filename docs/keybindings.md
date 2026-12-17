@@ -21,6 +21,7 @@
 | `Shift+PgUp` / `Shift+PgDn` | Scroll half-page up / down in pane scrollback |
 | `Shift+Up` / `Shift+Down` | Scroll 1 line up / down in pane scrollback |
 | `Shift+Home` / `Shift+End` | Jump to top / live bottom of scrollback |
+| `Alt+Up` / `Alt+Down` | Jump to previous / next shell prompt (`OSC 133`) |
 | `Ctrl+Shift+Space` / `Ctrl+Shift+X` | Toggle keyboard copy mode |
 | `Ctrl+Shift+C` | Copy active mouse/copy selection, or enter copy mode |
 | `Ctrl+Shift+V` | Paste clipboard register into active pane (bracketed paste) |

@@ -23,6 +23,10 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef OPALTERM_DATADIR
+#define OPALTERM_DATADIR "/usr/local/share/opalterm"
+#endif
+
 #define RESUME_RETRY_INTERVAL_MS 50U
 #define RESUME_MAX_RETRIES 40
 
@@ -103,6 +107,41 @@ static void resolve_target_user(TargetUser *tu) {
       snprintf(tu->home, sizeof(tu->home), "%s", pwd.pw_dir);
     if (pwd.pw_shell && pwd.pw_shell[0])
       snprintf(tu->shell, sizeof(tu->shell), "%s", pwd.pw_shell);
+  }
+
+  if (getuid() == tu->uid) {
+    const char *env_shell = getenv("SHELL");
+    if (env_shell && env_shell[0] == '/' && access(env_shell, X_OK) == 0)
+      snprintf(tu->shell, sizeof(tu->shell), "%s", env_shell);
+  }
+}
+
+static void resolve_datadir(char *buf, size_t cap) {
+  if (!buf || cap == 0)
+    return;
+  buf[0] = '\0';
+
+  char probe[512];
+  int n = snprintf(probe, sizeof(probe), "%s/shell-integration", OPALTERM_DATADIR);
+  if (n > 0 && (size_t)n < sizeof(probe) && access(probe, R_OK | X_OK) == 0) {
+    snprintf(buf, cap, "%s", OPALTERM_DATADIR);
+    return;
+  }
+
+  char exe[512];
+  ssize_t rl = readlink("/proc/self/exe", exe, sizeof(exe) - 1U);
+  if (rl > 0) {
+    exe[(size_t)rl] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (slash) {
+      *slash = '\0';
+      n = snprintf(probe, sizeof(probe), "%s/shell-integration", exe);
+      if (n > 0 && (size_t)n < sizeof(probe) &&
+          access(probe, R_OK | X_OK) == 0) {
+        snprintf(buf, cap, "%s", exe);
+        return;
+      }
+    }
   }
 }
 
@@ -565,6 +604,12 @@ static void on_key_event(const InputKeyEvent *ev, void *userdata) {
     if (param >= 1)
       mux_select_tab(app->mux, (size_t)(param - 1));
     return;
+  case KEY_ACTION_PROMPT_PREV:
+    mux_jump_prompt(app->mux, -1);
+    return;
+  case KEY_ACTION_PROMPT_NEXT:
+    mux_jump_prompt(app->mux, 1);
+    return;
   case KEY_ACTION_NONE:
     break;
   }
@@ -726,7 +771,18 @@ int main(int argc, char **argv) {
                                         sizeof(app.runtime_dir_path));
   log_init_dirfd(app.runtime_dir_fd, tu.uid, tu.gid);
   config_load_default(&app.cfg, tu.home, tu.uid);
-  LOG_INFO("opalterm starting (target uid=%lu)...\n", (unsigned long)tu.uid);
+  if (app.cfg.shell[0] != '\0') {
+    if (access(app.cfg.shell, X_OK) == 0)
+      snprintf(tu.shell, sizeof(tu.shell), "%s", app.cfg.shell);
+    else
+      LOG_WARN("Configured shell '%s' not executable; keeping '%s'\n",
+               app.cfg.shell, tu.shell);
+  }
+  char datadir[512];
+  resolve_datadir(datadir, sizeof(datadir));
+  LOG_INFO("opalterm starting (uid=%lu, shell=%s, cwd=%s, si=%s)...\n",
+           (unsigned long)tu.uid, tu.shell, app.cfg.working_dir,
+           app.cfg.shell_integration);
 
   app.el = eloop_create();
   if (!app.el) {
@@ -818,6 +874,9 @@ int main(int argc, char **argv) {
       .user = tu.user,
       .home = tu.home,
       .shell = tu.shell,
+      .cwd = NULL,
+      .shell_integration = app.cfg.shell_integration,
+      .datadir = datadir[0] ? datadir : NULL,
       .ipc_sock_path = ipc_server_socket_path(app.ipc),
       .argv = NULL,
   };

@@ -576,6 +576,35 @@ int main(void) {
   pump_until(el, screen_has_needle, &da1_pred, 2000);
   assert(screen_has_needle(&da1_pred));
 
+  /* OSC 7 CWD tracking + OSC 133 prompt recording/jump + cursor restore */
+  vterm_input_write(p0->vt, "\x1b[2J\x1b[H", 7);
+  vterm_input_write(p0->vt, "\x1b]7;file://vm/tmp/my%20dir\x07", 28);
+  assert(strcmp(p0->cwd, "/tmp/my dir") == 0);
+
+  p0->cursor_shape = CURSOR_SHAPE_BEAM;
+  cfg.cursor_shape = CURSOR_SHAPE_HOLLOW;
+  vterm_input_write(p0->vt, "\x1b]133;A\x07", 8);
+  assert(p0->cursor_shape == CURSOR_SHAPE_HOLLOW);
+  assert(p0->num_prompts >= 1);
+
+  for (int i = 0; i < 30; i++)
+    vterm_input_write(p0->vt, "cmd_out\r\n", 9);
+  vterm_input_write(p0->vt, "\x1b]133;A\x07", 8);
+  for (int i = 0; i < 30; i++)
+    vterm_input_write(p0->vt, "later_out\r\n", 11);
+  vterm_screen_flush_damage(p0->vtscreen);
+
+  assert(p0->scroll_offset == 0);
+  assert(mux_jump_prompt(ctx.mux, -1) == 0);
+  assert(p0->scroll_offset > 0);
+  size_t off1 = p0->scroll_offset;
+  assert(mux_jump_prompt(ctx.mux, -1) == 0);
+  assert(p0->scroll_offset > off1);
+  assert(mux_jump_prompt(ctx.mux, 1) == 0);
+  assert(p0->scroll_offset == off1);
+  assert(mux_jump_prompt(ctx.mux, 1) == 0);
+  assert(p0->scroll_offset == 0);
+
   /* Close final tab */
   assert(mux_close_active_pane(ctx.mux) == 0);
   assert(ctx.empty_called);

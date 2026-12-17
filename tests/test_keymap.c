@@ -240,6 +240,16 @@ static void test_custom_keybind_table(void) {
   ev = (InputKeyEvent){.keysym = XKB_KEY_Q,
                        .mods = INPUT_MOD_CTRL | INPUT_MOD_SHIFT};
   assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_CLOSE_TAB);
+
+  /* prompt_prev / prompt_next defaults (Alt+Up / Alt+Down) and names */
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Up, .mods = INPUT_MOD_ALT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_PROMPT_PREV);
+  ev = (InputKeyEvent){.keysym = XKB_KEY_Down, .mods = INPUT_MOD_ALT};
+  assert(keymap_match_table(&tbl, &ev, &param) == KEY_ACTION_PROMPT_NEXT);
+  assert(keymap_action_from_name("prompt_prev", &parsed_act, &param) &&
+         parsed_act == KEY_ACTION_PROMPT_PREV);
+  assert(keymap_action_from_name("prompt_next", &parsed_act, &param) &&
+         parsed_act == KEY_ACTION_PROMPT_NEXT);
 }
 
 int main(void) {

@@ -70,6 +70,10 @@ int main(void) {
           "enabled = false\n"
           "natural_scrolling = yes\n"
           "scroll_lines = 99\n"
+          "[terminal]\n"
+          "shell = /usr/bin/fish\n"
+          "working_dir = active\n"
+          "shell_integration = no-cursor\n"
           "[cursor]\n"
           "shape = hollow\n"
           "blink = true\n"
@@ -87,6 +91,9 @@ int main(void) {
   assert(!cfg.mouse_enabled);
   assert(cfg.natural_scrolling);
   assert(cfg.mouse_scroll_lines == 20);
+  assert(strcmp(cfg.shell, "/usr/bin/fish") == 0);
+  assert(strcmp(cfg.working_dir, "active") == 0);
+  assert(strcmp(cfg.shell_integration, "no-cursor") == 0);
   assert(cfg.cursor_shape == CURSOR_SHAPE_HOLLOW);
   assert(cfg.cursor_blink);
   assert(cfg.cursor_blink_ms == 450U);

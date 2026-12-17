@@ -85,6 +85,12 @@ struct Pane {
   int pending_sixel_newlines;
   PaneSixel sixels[SIXEL_MAX_IMAGES_PER_PANE];
   size_t num_sixels;
+  char cwd[512];
+  char osc_accum[512];
+  size_t osc_accum_len;
+#define MUX_MAX_PROMPTS 256U
+  int prompt_lines[MUX_MAX_PROMPTS];
+  size_t num_prompts;
   bool vt_dirty;
 
   Tab *tab;
@@ -121,6 +127,7 @@ int mux_scroll_up(Mux *mux, int lines);
 int mux_scroll_down(Mux *mux, int lines);
 int mux_scroll_top(Mux *mux);
 int mux_scroll_bottom(Mux *mux);
+int mux_jump_prompt(Mux *mux, int dir);
 int mux_enter_copy_mode(Mux *mux);
 void mux_exit_copy_mode(Mux *mux);
 bool mux_in_copy_mode(const Mux *mux);
@@ -155,5 +162,49 @@ bool pane_cell_selected(const Pane *pane, int logical_line, int col);
 bool mux_needs_render(const Mux *mux);
 void mux_clear_render_flag(Mux *mux);
 void mux_request_render(Mux *mux);
+
+static inline bool mux_utf8_next(const char *s, size_t len, size_t *pos,
+                                 uint32_t *out_cp) {
+  if (!s || !pos || *pos >= len)
+    return false;
+  unsigned char c0 = (unsigned char)s[*pos];
+  if (c0 < 0x80U) {
+    (*pos)++;
+    *out_cp = c0;
+    return true;
+  }
+  if ((c0 & 0xE0U) == 0xC0U && *pos + 1U < len) {
+    unsigned char c1 = (unsigned char)s[*pos + 1U];
+    if ((c1 & 0xC0U) == 0x80U) {
+      *pos += 2U;
+      *out_cp = ((uint32_t)(c0 & 0x1FU) << 6) | (uint32_t)(c1 & 0x3FU);
+      return true;
+    }
+  } else if ((c0 & 0xF0U) == 0xE0U && *pos + 2U < len) {
+    unsigned char c1 = (unsigned char)s[*pos + 1U];
+    unsigned char c2 = (unsigned char)s[*pos + 2U];
+    if ((c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U) {
+      *pos += 3U;
+      *out_cp = ((uint32_t)(c0 & 0x0FU) << 12) |
+                ((uint32_t)(c1 & 0x3FU) << 6) | (uint32_t)(c2 & 0x3FU);
+      return true;
+    }
+  } else if ((c0 & 0xF8U) == 0xF0U && *pos + 3U < len) {
+    unsigned char c1 = (unsigned char)s[*pos + 1U];
+    unsigned char c2 = (unsigned char)s[*pos + 2U];
+    unsigned char c3 = (unsigned char)s[*pos + 3U];
+    if ((c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
+        (c3 & 0xC0U) == 0x80U) {
+      *pos += 4U;
+      *out_cp = ((uint32_t)(c0 & 0x07U) << 18) |
+                ((uint32_t)(c1 & 0x3FU) << 12) |
+                ((uint32_t)(c2 & 0x3FU) << 6) | (uint32_t)(c3 & 0x3FU);
+      return true;
+    }
+  }
+  (*pos)++;
+  *out_cp = 0xFFFD;
+  return true;
+}
 
 #endif /* OPALTERM_MUX_MUX_H */

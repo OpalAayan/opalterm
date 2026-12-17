@@ -8,6 +8,7 @@
 #include <grp.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -202,24 +203,60 @@ exec_child_process(const char *slave_name, struct winsize ws,
 
   setenv("TERM", "xterm-256color", 1);
   setenv("COLORTERM", "truecolor", 1);
+  setenv("TERM_PROGRAM", "opalterm", 1);
   setenv("TERM_SESSION_TYPE", "kms", 1);
 
   if (opts->ipc_sock_path && opts->ipc_sock_path[0])
     setenv("OPALTERM_SOCK", opts->ipc_sock_path, 1);
+
+  const char *shell =
+      (opts->shell && opts->shell[0]) ? opts->shell : "/bin/sh";
+  setenv("SHELL", shell, 1);
 
   if (drop_privs) {
     if (opts->user && opts->user[0]) {
       setenv("USER", opts->user, 1);
       setenv("LOGNAME", opts->user, 1);
     }
-    if (opts->home && opts->home[0]) {
+    if (opts->home && opts->home[0])
       setenv("HOME", opts->home, 1);
-      if (chdir(opts->home) < 0) {
-        /* Best-effort chdir */
+  } else {
+    const char *cur_home = getenv("HOME");
+    if ((!cur_home || !cur_home[0]) && opts->home && opts->home[0])
+      setenv("HOME", opts->home, 1);
+  }
+
+  if (opts->cwd && opts->cwd[0] == '/' && chdir(opts->cwd) == 0) {
+    /* Started in requested CWD */
+  } else if (opts->home && opts->home[0] == '/' && chdir(opts->home) == 0) {
+    /* Fallback to user $HOME so new tabs never inherit launch CWD */
+  } else if (chdir("/") == 0) {
+    /* Final fallback */
+  }
+
+  if (opts->shell_integration && opts->shell_integration[0] &&
+      strcmp(opts->shell_integration, "disabled") != 0) {
+    setenv("OPALTERM_SHELL_INTEGRATION", opts->shell_integration, 1);
+    if (opts->datadir && opts->datadir[0]) {
+      setenv("OPALTERM_INSTALLATION_DIR", opts->datadir, 1);
+      char si_dir[512];
+      int n = snprintf(si_dir, sizeof(si_dir), "%s/shell-integration",
+                       opts->datadir);
+      if (n > 0 && (size_t)n < sizeof(si_dir)) {
+        setenv("OPALTERM_INJECTED_XDG_DIR", si_dir, 1);
+        const char *old_xdg = getenv("XDG_DATA_DIRS");
+        const char *base_xdg =
+            (old_xdg && old_xdg[0]) ? old_xdg : "/usr/local/share:/usr/share";
+        char new_xdg[2048];
+        int xn = snprintf(new_xdg, sizeof(new_xdg), "%s:%s", si_dir, base_xdg);
+        if (xn > 0 && (size_t)xn < sizeof(new_xdg))
+          setenv("XDG_DATA_DIRS", new_xdg, 1);
       }
     }
-    if (opts->shell && opts->shell[0])
-      setenv("SHELL", opts->shell, 1);
+  } else {
+    unsetenv("OPALTERM_SHELL_INTEGRATION");
+    unsetenv("OPALTERM_INSTALLATION_DIR");
+    unsetenv("OPALTERM_INJECTED_XDG_DIR");
   }
 
   if (opts->argv && opts->argv[0]) {
@@ -241,8 +278,6 @@ exec_child_process(const char *slave_name, struct winsize ws,
     _exit(127);
   }
 
-  const char *shell =
-      (opts->shell && opts->shell[0]) ? opts->shell : "/bin/sh";
   union {
     const char *c;
     char *m;

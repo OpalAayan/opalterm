@@ -30,6 +30,9 @@ For safety, configuration files are opened with `O_NOFOLLOW` (symlinks rejected)
 | `line_spacing` | Integer | `[0, 16]`, default `2` | Extra vertical line spacing in pixels |
 | `scrollback_lines` (alias `scrollback`) | Unsigned | `[100, 100000]`, default `10000` | Circular scrollback lines per pane |
 | `dpms_timeout` (alias `dpms_timeout_sec`) | Unsigned | `[0, 86400]`, default `300` | Idle seconds before monitor power-off (`0` disables) |
+| `shell` | String | `""` (`auto`) | Path to shell binary (e.g. `/usr/bin/fish`); defaults to `$SHELL` or `/etc/passwd` login shell |
+| `working_dir` (alias `cwd`) | String | `home` | Start dir for new tabs/splits: `home` (`$HOME`), `active` (`OSC 7` / `/proc/<pid>/cwd`), or `/abs/path` |
+| `shell_integration` | String | `enabled` | `enabled`, `disabled`, or flags `no-cursor`, `no-title` (`OPALTERM_SHELL_INTEGRATION`) |
 
 ### `[colors]`
 
@@ -80,4 +83,18 @@ Override any multiplexer shortcut cleanly under `[keybindings]` (alias `[keys]`)
 - Key names: any XKB keysym name (case-insensitive) plus aliases `pgup`/`pgdn`, `up`/`down`/`left`/`right`, `esc`, `enter`, `bs`, `del`, `ins`, `space`, `plus` (`+`), `minus` (`-`), `equal` (`=`), `backslash` (`\`), `bar` (`|`), `slash` (`/`).
 - Shifted punctuation equivalence: combinations with `shift` match both shifted and unshifted symbol pairs (for example `ctrl+shift+\` also matches XKB `ctrl+shift+|`).
 - Note: Setting an action in `[keybindings]` replaces all compiled default bindings for that action; `Ctrl+Alt+F1..F12` VT switching is always kept active.
-- Actions: `new_tab`, `close_pane`, `close_tab`, `next_tab`, `prev_tab`, `tab_1`..`tab_9`, `split_v`, `split_h`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `zoom_in`, `zoom_out`, `zoom_reset`, `scroll_up` (`scroll_page_up`), `scroll_down` (`scroll_page_down`), `scroll_line_up`, `scroll_line_down`, `scroll_top`, `scroll_bottom`, `copy_mode`, `copy_yank` (`copy`), `paste`.
+- Actions: `new_tab`, `close_pane`, `close_tab`, `next_tab`, `prev_tab`, `tab_1`..`tab_9`, `split_v`, `split_h`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `zoom_in`, `zoom_out`, `zoom_reset`, `scroll_up` (`scroll_page_up`), `scroll_down` (`scroll_page_down`), `scroll_line_up`, `scroll_line_down`, `scroll_top`, `scroll_bottom`, `prompt_prev`, `prompt_next`, `copy_mode`, `copy_yank` (`copy`), `paste`.
+
+## Shell Integration (`fish`, `zsh`, `bash`)
+
+`opalterm` injects `OPALTERM_SHELL_INTEGRATION`, `OPALTERM_INSTALLATION_DIR`, and `XDG_DATA_DIRS` (which auto-loads `fish/vendor_conf.d/opalterm-shell-integration.fish` with zero manual edits) providing:
+- `OSC 7` working directory reporting for `working_dir = active`
+- `OSC 133` prompt markers (`Alt+Up`/`Alt+Down` prompt jumping) and automatic `[cursor] shape` restoration after TUI programs exit
+- Dynamic terminal titles (`OSC 2`), unless `no-title` or `disabled` is configured
+
+For `zsh` or `bash`, optionally source the shipped integration helper:
+```sh
+[ -n "$OPALTERM_INSTALLATION_DIR" ] && source "$OPALTERM_INSTALLATION_DIR/shell-integration/zsh/opalterm-integration.zsh"
+# or for bash:
+[ -n "$OPALTERM_INSTALLATION_DIR" ] && source "$OPALTERM_INSTALLATION_DIR/shell-integration/bash/opalterm-integration.bash"
+```

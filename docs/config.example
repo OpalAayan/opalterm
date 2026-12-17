@@ -19,6 +19,12 @@ line_spacing = 2
 scrollback_lines = 10000
 # Idle DPMS display blanking timeout in seconds [0, 86400] (0 disables DPMS)
 dpms_timeout = 300
+# Shell to spawn: empty/"auto" uses $SHELL or passwd login shell (e.g. /usr/bin/fish)
+# shell = /usr/bin/fish
+# Working directory for new tabs/splits: "home", "active" (inherit OSC 7 CWD), or /abs/path
+working_dir = home
+# Shell integration flags: "enabled", "disabled", "no-cursor", "no-title"
+shell_integration = enabled
 
 [colors]
 # Colors accept #RRGGBB, 0xRRGGBB, or 0x00RRGGBB (Nord defaults shown)
@@ -89,6 +95,8 @@ trail_threshold   = 2
 # scroll_line_down = shift+down
 # scroll_top       = shift+home
 # scroll_bottom    = shift+end
+# prompt_prev      = alt+up
+# prompt_next      = alt+down
 # copy_mode        = ctrl+shift+space, ctrl+shift+x
 # copy_yank        = ctrl+shift+c
 # paste            = ctrl+shift+v

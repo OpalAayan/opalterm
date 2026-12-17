@@ -7,6 +7,7 @@ PKG_CONFIG ?= pkg-config
 PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
 SYSCONFDIR ?= /etc/opalterm
+DATADIR    ?= $(PREFIX)/share/opalterm
 DOCDIR     ?= $(PREFIX)/share/doc/opalterm
 DESTDIR    ?=
 DEBUG      ?= 0
@@ -35,7 +36,7 @@ OPT_FLAGS += -flto
 HARDEN_LD += -flto
 endif
 
-CPPFLAGS     := -D_GNU_SOURCE -Isrc $(PKG_CFLAGS)
+CPPFLAGS     := -D_GNU_SOURCE -Isrc -DOPALTERM_DATADIR=\"$(DATADIR)\" $(PKG_CFLAGS)
 CFLAGS       := -std=c11 $(WARN_FLAGS) $(OPT_FLAGS) $(HARDEN_FLAGS) -MMD -MP
 LDFLAGS      ?=
 REL_LDFLAGS  := $(HARDEN_LD) $(LDFLAGS)
@@ -124,7 +125,7 @@ help:
 	@printf "  make check                    Run dependency check (no sudo required)\n"
 	@printf "  make [DEBUG=1] [LTO=1]        Build hardened opalterm binary\n"
 	@printf "  make asan                     Build ASan/UBSan instrumented binary\n"
-	@printf "  make test                     Run all 14 ASan+UBSan+LSan tests\n"
+	@printf "  make test                     Run all 15 ASan+UBSan+LSan tests\n"
 	@printf "  make stress                   Run stress suite under ASan+UBSan+LSan\n"
 	@printf "  make valgrind                 Run unit tests under Valgrind (if installed)\n"
 	@printf "  sudo make install [FLAGS]     Run check, then install binary, config example & docs\n"
@@ -232,12 +233,19 @@ install: check opalterm
 	install -m 755 opalterm $(DESTDIR)$(BINDIR)/opalterm
 	install -d $(DESTDIR)$(SYSCONFDIR)
 	install -m 644 docs/config.example $(DESTDIR)$(SYSCONFDIR)/config.example
+	install -d $(DESTDIR)$(DATADIR)/shell-integration/fish/vendor_conf.d
+	install -m 644 shell-integration/fish/vendor_conf.d/opalterm-shell-integration.fish $(DESTDIR)$(DATADIR)/shell-integration/fish/vendor_conf.d/opalterm-shell-integration.fish
+	install -d $(DESTDIR)$(DATADIR)/shell-integration/zsh
+	install -m 644 shell-integration/zsh/opalterm-integration.zsh $(DESTDIR)$(DATADIR)/shell-integration/zsh/opalterm-integration.zsh
+	install -d $(DESTDIR)$(DATADIR)/shell-integration/bash
+	install -m 644 shell-integration/bash/opalterm-integration.bash $(DESTDIR)$(DATADIR)/shell-integration/bash/opalterm-integration.bash
 	install -d $(DESTDIR)$(DOCDIR)
 	install -m 644 README.md $(DESTDIR)$(DOCDIR)/README.md
 	install -m 644 docs/*.md $(DESTDIR)$(DOCDIR)/
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/opalterm
+	rm -rf $(DESTDIR)$(DATADIR)
 	rm -rf $(DESTDIR)$(DOCDIR)
 	rm -f $(DESTDIR)$(SYSCONFDIR)/config.example
 ifeq ($(PURGE),1)

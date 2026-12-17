@@ -19,6 +19,9 @@ typedef struct {
   const char *user;
   const char *home;
   const char *shell;
+  const char *cwd;
+  const char *shell_integration;
+  const char *datadir;
   const char *ipc_sock_path;
   const char *const *argv;
 } PtySpawnOpts;

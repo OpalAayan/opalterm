@@ -32,6 +32,9 @@ typedef struct {
   int cursor_thickness;
   unsigned int cursor_trail_ms;
   int cursor_trail_threshold;
+  char shell[256];
+  char working_dir[256];
+  char shell_integration[64];
   uint32_t default_bg;
   uint32_t default_fg;
   uint32_t cursor_bg;
@@ -74,6 +77,9 @@ static inline AppConfig app_config_defaults(void) {
       .cursor_thickness = 2,
       .cursor_trail_ms = 0,
       .cursor_trail_threshold = 2,
+      .shell = "",
+      .working_dir = "home",
+      .shell_integration = "enabled",
       .default_bg = 0x002E3440,
       .default_fg = 0x00D8DEE9,
       .cursor_bg = 0x00D8DEE9,

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 #define MUX_DEFAULT_SCROLLBACK 10000U
@@ -26,6 +27,9 @@ struct Mux {
   char *opt_user;
   char *opt_home;
   char *opt_shell;
+  char *opt_cwd;
+  char *opt_si;
+  char *opt_datadir;
   char *opt_sock;
 
   Tab **tabs;
@@ -283,9 +287,22 @@ static int on_vt_sb_pushline(int cols, const VTermScreenCell *cells,
           continue;
         }
       }
-      pane->sixels[dst++] = *ps;
+    pane->sixels[dst++] = *ps;
     }
     pane->num_sixels = dst;
+  }
+  if (pane->num_prompts > 0 && pane->tab && pane->tab->mux) {
+    int sb_limit = -(int)((pane->tab->mux->cfg &&
+                           pane->tab->mux->cfg->scrollback_lines > 0)
+                              ? pane->tab->mux->cfg->scrollback_lines
+                              : MUX_DEFAULT_SCROLLBACK);
+    size_t pdst = 0;
+    for (size_t i = 0; i < pane->num_prompts; i++) {
+      int ln = pane->prompt_lines[i] - 1;
+      if (ln >= sb_limit)
+        pane->prompt_lines[pdst++] = ln;
+    }
+    pane->num_prompts = pdst;
   }
   return 1;
 }
@@ -326,6 +343,14 @@ static int on_vt_sb_clear(void *user) {
       pane->sixels[dst++] = *ps;
     }
     pane->num_sixels = dst;
+  }
+  {
+    size_t pdst = 0;
+    for (size_t i = 0; i < pane->num_prompts; i++) {
+      if (pane->prompt_lines[i] >= 0)
+        pane->prompt_lines[pdst++] = pane->prompt_lines[i];
+    }
+    pane->num_prompts = pdst;
   }
   mark_pane_render(pane);
   return 1;
@@ -451,7 +476,108 @@ static int on_vt_csi(const char *leader, const long args[], int argcount,
   return 0;
 }
 
+static int hex_val(char c) {
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static void handle_osc7_cwd(Pane *pane, const char *uri) {
+  if (!uri || strncmp(uri, "file://", 7) != 0)
+    return;
+  const char *p = uri + 7;
+  const char *slash = strchr(p, '/');
+  if (!slash)
+    return;
+
+  char decoded[512];
+  size_t di = 0;
+  for (size_t i = 0; slash[i] != '\0' && di + 1U < sizeof(decoded); i++) {
+    if (slash[i] == '%' && slash[i + 1] != '\0' && slash[i + 2] != '\0') {
+      int hi = hex_val(slash[i + 1]);
+      int lo = hex_val(slash[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        char b = (char)((hi << 4) | lo);
+        if (b == '\0')
+          return;
+        decoded[di++] = b;
+        i += 2U;
+        continue;
+      }
+    }
+    decoded[di++] = slash[i];
+  }
+  decoded[di] = '\0';
+  if (decoded[0] == '/')
+    snprintf(pane->cwd, sizeof(pane->cwd), "%s", decoded);
+}
+
+static void pane_record_prompt(Pane *pane, int line) {
+  if (pane->num_prompts > 0 &&
+      pane->prompt_lines[pane->num_prompts - 1U] == line)
+    return;
+  if (pane->num_prompts >= MUX_MAX_PROMPTS) {
+    memmove(&pane->prompt_lines[0], &pane->prompt_lines[1],
+            (MUX_MAX_PROMPTS - 1U) * sizeof(int));
+    pane->num_prompts = MUX_MAX_PROMPTS - 1U;
+  }
+  pane->prompt_lines[pane->num_prompts++] = line;
+}
+
+static int on_vt_osc(int command, VTermStringFragment frag, void *user) {
+  Pane *pane = user;
+  if (!pane || !pane->tab || !pane->tab->mux)
+    return 0;
+  if (command != 7 && command != 133)
+    return 0;
+
+  if (frag.initial) {
+    pane->osc_accum_len = 0;
+    pane->osc_accum[0] = '\0';
+  }
+  size_t room = sizeof(pane->osc_accum) - 1U - pane->osc_accum_len;
+  size_t copy_n = frag.len < room ? frag.len : room;
+  if (copy_n > 0 && frag.str) {
+    memcpy(pane->osc_accum + pane->osc_accum_len, frag.str, copy_n);
+    pane->osc_accum_len += copy_n;
+    pane->osc_accum[pane->osc_accum_len] = '\0';
+  }
+  if (!frag.final)
+    return 1;
+
+  if (command == 7) {
+    handle_osc7_cwd(pane, pane->osc_accum);
+    return 1;
+  }
+
+  /* command == 133: semantic prompt markers (A/B/C/D) */
+  if (pane->osc_accum[0] == 'A' &&
+      (pane->osc_accum[1] == '\0' || pane->osc_accum[1] == ';')) {
+    VTermPos cpos = {0, 0};
+    if (pane->vt)
+      vterm_state_get_cursorpos(vterm_obtain_state(pane->vt), &cpos);
+    pane_record_prompt(pane, cpos.row);
+
+    Mux *mux = pane->tab->mux;
+    if (mux->cfg && strcmp(mux->cfg->shell_integration, "disabled") != 0 &&
+        strstr(mux->cfg->shell_integration, "no-cursor") == NULL) {
+      if (pane->cursor_shape != mux->cfg->cursor_shape ||
+          pane->cursor_blink != mux->cfg->cursor_blink) {
+        pane->cursor_shape = mux->cfg->cursor_shape;
+        pane->cursor_blink = mux->cfg->cursor_blink;
+        mark_pane_render(pane);
+      }
+    }
+  }
+  return 1;
+}
+
 static const VTermStateFallbacks k_vt_fallbacks = {
+    .osc = on_vt_osc,
     .csi = on_vt_csi,
     .dcs = on_vt_dcs,
 };
@@ -662,6 +788,47 @@ static void mux_remove_pane(Mux *mux, Tab *tab, Pane *target) {
   remove_empty_tab_locked(mux, tab_idx);
 }
 
+static void resolve_spawn_cwd(const Mux *mux, char *out, size_t cap) {
+  if (!out || cap == 0)
+    return;
+  out[0] = '\0';
+  if (!mux)
+    return;
+
+  const char *wd = (mux->cfg && mux->cfg->working_dir[0])
+                       ? mux->cfg->working_dir
+                       : "home";
+  if (strcmp(wd, "active") == 0) {
+    const Pane *ap = mux_active_pane(mux);
+    if (ap) {
+      if (ap->cwd[0] == '/') {
+        snprintf(out, cap, "%s", ap->cwd);
+        return;
+      }
+      if (ap->pty) {
+        pid_t pid = pty_child_pid(ap->pty);
+        if (pid > 0) {
+          char proc_path[64];
+          snprintf(proc_path, sizeof(proc_path), "/proc/%d/cwd", (int)pid);
+          ssize_t n = readlink(proc_path, out, cap - 1U);
+          if (n > 0) {
+            out[(size_t)n] = '\0';
+            if (out[0] == '/')
+              return;
+          }
+          out[0] = '\0';
+        }
+      }
+    }
+  } else if (wd[0] == '/') {
+    snprintf(out, cap, "%s", wd);
+    return;
+  }
+
+  if (mux->opt_home && mux->opt_home[0] == '/')
+    snprintf(out, cap, "%s", mux->opt_home);
+}
+
 static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
                          int start_row_px) {
   Mux *mux = tab->mux;
@@ -736,9 +903,17 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
     pane->cursor_blink = mux->cfg->cursor_blink;
   }
 
+  char spawn_cwd[512];
+  resolve_spawn_cwd(mux, spawn_cwd, sizeof(spawn_cwd));
+  PtySpawnOpts opts = mux->spawn_opts;
+  if (spawn_cwd[0] == '/') {
+    opts.cwd = spawn_cwd;
+    snprintf(pane->cwd, sizeof(pane->cwd), "%s", spawn_cwd);
+  }
+
   pane->pty = pty_spawn(mux->el, (unsigned short)rows, (unsigned short)cols,
                         (unsigned short)(cols * mux->cell_w),
-                        (unsigned short)(rows * mux->cell_h), &mux->spawn_opts,
+                        (unsigned short)(rows * mux->cell_h), &opts,
                         on_pty_read, on_pty_eof, pane);
   if (!pane->pty) {
     vterm_free(pane->vt);
@@ -788,12 +963,18 @@ Mux *mux_create(Eloop *el, const AppConfig *cfg, uint32_t screen_w,
   mux->opt_user = xstrdup(spawn_opts->user);
   mux->opt_home = xstrdup(spawn_opts->home);
   mux->opt_shell = xstrdup(spawn_opts->shell);
+  mux->opt_cwd = xstrdup(spawn_opts->cwd);
+  mux->opt_si = xstrdup(spawn_opts->shell_integration);
+  mux->opt_datadir = xstrdup(spawn_opts->datadir);
   mux->opt_sock = xstrdup(spawn_opts->ipc_sock_path);
 
   mux->spawn_opts = *spawn_opts;
   mux->spawn_opts.user = mux->opt_user;
   mux->spawn_opts.home = mux->opt_home;
   mux->spawn_opts.shell = mux->opt_shell;
+  mux->spawn_opts.cwd = mux->opt_cwd;
+  mux->spawn_opts.shell_integration = mux->opt_si;
+  mux->spawn_opts.datadir = mux->opt_datadir;
   mux->spawn_opts.ipc_sock_path = mux->opt_sock;
 
   mux->cap_tabs = 8;
@@ -828,6 +1009,9 @@ void mux_destroy(Mux *mux) {
   free(mux->opt_user);
   free(mux->opt_home);
   free(mux->opt_shell);
+  free(mux->opt_cwd);
+  free(mux->opt_si);
+  free(mux->opt_datadir);
   free(mux->opt_sock);
   free(mux);
 }
@@ -1138,6 +1322,49 @@ int mux_scroll_bottom(Mux *mux) {
     return -EINVAL;
   if (pane->scroll_offset != 0) {
     pane->scroll_offset = 0;
+    mux->layout_gen++;
+    mux->need_render = true;
+  }
+  return 0;
+}
+
+int mux_jump_prompt(Mux *mux, int dir) {
+  Pane *pane = mux_active_pane(mux);
+  if (!pane || dir == 0)
+    return -EINVAL;
+
+  size_t sb_n = scrollback_count(pane->scrollback);
+  int cur_top = -(int)pane->scroll_offset;
+  bool found = false;
+  int target = cur_top;
+
+  if (dir < 0) {
+    for (size_t i = 0; i < pane->num_prompts; i++) {
+      int ln = pane->prompt_lines[i];
+      if (ln < cur_top && (!found || ln > target)) {
+        target = ln;
+        found = true;
+      }
+    }
+    if (!found)
+      return -ENOENT;
+  } else {
+    for (size_t i = 0; i < pane->num_prompts; i++) {
+      int ln = pane->prompt_lines[i];
+      if (ln > cur_top && (!found || ln < target)) {
+        target = ln;
+        found = true;
+      }
+    }
+    if (!found || target >= 0)
+      target = 0;
+  }
+
+  size_t next_off = (target < 0) ? (size_t)(-target) : 0U;
+  if (next_off > sb_n)
+    next_off = sb_n;
+  if (next_off != pane->scroll_offset) {
+    pane->scroll_offset = next_off;
     mux->layout_gen++;
     mux->need_render = true;
   }
@@ -1803,6 +2030,21 @@ static void check_bell_cb_mux(LayoutNode *leaf, void *ud) {
     *flag = true;
 }
 
+static size_t utf8_prefix_bytes(const char *s, size_t max_cols) {
+  size_t i = 0;
+  size_t cols = 0;
+  size_t n = s ? strlen(s) : 0U;
+  while (i < n && cols < max_cols) {
+    size_t prev = i;
+    uint32_t cp = 0;
+    mux_utf8_next(s, n, &i, &cp);
+    (void)cp;
+    cols++;
+    (void)prev;
+  }
+  return i;
+}
+
 int mux_format_tab_label(const Tab *tab, size_t index, char *buf, size_t cap) {
   if (!buf || cap == 0)
     return 0;
@@ -1812,12 +2054,22 @@ int mux_format_tab_label(const Tab *tab, size_t index, char *buf, size_t cap) {
   const Pane *tp = tab ? tab->active_pane : NULL;
   int len = 0;
   if (tp && tp->title[0] != '\0') {
-    len = snprintf(buf, cap, " %s%zu: %.18s ", has_bell ? "*" : "", index + 1,
-                   tp->title);
+    int title_bytes = (int)utf8_prefix_bytes(tp->title, 18U);
+    len = snprintf(buf, cap, " %s%zu: %.*s ", has_bell ? "*" : "", index + 1,
+                   title_bytes, tp->title);
   } else {
     len = snprintf(buf, cap, " %s%zu ", has_bell ? "*" : "", index + 1);
   }
   return (len > 0) ? len : 0;
+}
+
+static int utf8_col_count(const char *s, size_t byte_len) {
+  size_t pos = 0;
+  int cols = 0;
+  uint32_t cp = 0;
+  while (mux_utf8_next(s, byte_len, &pos, &cp))
+    cols++;
+  return cols;
 }
 
 int mux_tab_at_pixel(const Mux *mux, int px_x, int px_y) {
@@ -1832,10 +2084,11 @@ int mux_tab_at_pixel(const Mux *mux, int px_x, int px_y) {
   int tabbar_cols = (int)(mux->screen_w / (uint32_t)mux->cell_w);
   int col = 0;
   for (size_t t = 0; t < mux->num_tabs && col < tabbar_cols; t++) {
-    char label[48];
-    int len = mux_format_tab_label(mux->tabs[t], t, label, sizeof(label));
-    if (len <= 0)
+    char label[96];
+    int blen = mux_format_tab_label(mux->tabs[t], t, label, sizeof(label));
+    if (blen <= 0)
       continue;
+    int len = utf8_col_count(label, (size_t)blen);
     int end_col = col + len;
     if (end_col > tabbar_cols)
       end_col = tabbar_cols;
