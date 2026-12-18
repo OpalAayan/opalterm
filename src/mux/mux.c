@@ -37,6 +37,9 @@ struct Mux {
   size_t cap_tabs;
   size_t active_tab;
   uint64_t layout_gen;
+  uint64_t next_pane_id;
+  uint64_t next_tab_id;
+  uint64_t next_sixel_id;
 
   char *clipboard;
   size_t clipboard_len;
@@ -397,6 +400,8 @@ static int on_vt_dcs(const char *command, size_t commandlen,
     }
 
     pane->sixels[pane->num_sixels++] = (PaneSixel){
+        .id = (pane->tab && pane->tab->mux) ? ++pane->tab->mux->next_sixel_id
+                                            : 0U,
         .img = img,
         .anchor_line = cpos.row,
         .anchor_col = cpos.col,
@@ -840,6 +845,7 @@ static Pane *pane_create(Tab *tab, int rows, int cols, int start_col_px,
     return NULL;
 
   pane->tab = tab;
+  pane->id = ++mux->next_pane_id;
   pane->term_rows = rows;
   pane->term_cols = cols;
   pane->start_col_px = start_col_px;
@@ -1058,6 +1064,7 @@ int mux_new_tab(Mux *mux) {
     return -ENOMEM;
 
   tab->mux = mux;
+  tab->id = ++mux->next_tab_id;
   tab->term_cols = total_cols;
   tab->term_rows = rows;
 

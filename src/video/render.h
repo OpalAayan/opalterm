@@ -51,6 +51,12 @@ int render_frame(Renderer *r, uint32_t *fb, uint32_t stride_px,
                  RenderRect *out_damage, size_t max_damage,
                  size_t *out_n_damage);
 
+/* Explicit double-buffer index (0 or 1) variant of render_frame(). */
+int render_frame_for_buf(Renderer *r, int buf_idx, uint32_t *fb,
+                         uint32_t stride_px, const FontState *fs, Mux *mux,
+                         const AppConfig *cfg, RenderRect *out_damage,
+                         size_t max_damage, size_t *out_n_damage);
+
 /* Exact divisionless SWAR XRGB8888 alpha blend: fg * alpha + bg * (255-alpha). */
 static inline uint32_t render_blend_xrgb(uint32_t fg, uint32_t bg,
                                          uint8_t alpha) {

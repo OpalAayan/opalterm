@@ -179,8 +179,9 @@ static void app_try_render(App *app) {
   uint32_t *fb = drm_back_pixels(&app->drm);
   uint32_t stride_px = drm_back_stride_px(&app->drm);
 
-  if (render_frame(app->renderer, fb, stride_px, &app->font, app->mux,
-                   &app->cfg, damage, 64, &n_damage) < 0)
+  if (render_frame_for_buf(app->renderer, drm_back_index(&app->drm), fb,
+                           stride_px, &app->font, app->mux, &app->cfg, damage,
+                           64, &n_damage) < 0)
     return;
 
   mux_clear_render_flag(app->mux);
@@ -213,6 +214,10 @@ static void on_cursor_blink_timer(EloopTimer *timer, uint64_t exp,
   App *app = userdata;
   if (!app || app->gui_active || !app->drm_ready || !seat_is_active(app->seat) ||
       drm_is_dpms_off(&app->drm) || !app->cfg.cursor_blink)
+    return;
+  const Pane *ap = app->mux ? mux_active_pane(app->mux) : NULL;
+  if (!ap || !ap->cursor_visible || ap->scroll_offset > 0 || ap->copy.active ||
+      !ap->cursor_blink)
     return;
   app->cursor_blink_on = !app->cursor_blink_on;
   if (app->renderer) {

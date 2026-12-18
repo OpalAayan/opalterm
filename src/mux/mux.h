@@ -21,6 +21,7 @@ typedef struct Pane Pane;
 typedef void (*mux_empty_cb)(void *userdata);
 
 typedef struct {
+  uint64_t id;
   SixelImage *img;
   int anchor_line;
   int anchor_col;
@@ -51,6 +52,7 @@ typedef struct {
 } PaneMouseSel;
 
 struct Pane {
+  uint64_t id;
   Pty *pty;
   VTerm *vt;
   VTermScreen *vtscreen;
@@ -97,6 +99,7 @@ struct Pane {
 };
 
 struct Tab {
+  uint64_t id;
   LayoutNode *root;
   Pane *active_pane;
   int term_cols;
